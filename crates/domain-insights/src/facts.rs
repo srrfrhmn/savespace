@@ -18,12 +18,19 @@ use crate::rules::{BalanceFacts, FactSet, MonthFacts, SeriesCharge, Upcoming, We
 /// Weekly history looks back at most this many weeks.
 const MAX_WEEKS: i32 = 12;
 
-/// The flexible budget for this month, from the Budget page numbers.
+pub use savespace_core::budget::Period;
+
+/// The flexible budget for the current period, from the Budget page numbers:
+/// the flexible category plans (a month), or the spending plan (a week or a
+/// month, RFC 0002).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MonthInput {
-    /// The plans plus carried amounts, over planned flexible categories.
+    /// The period of the plan.
+    pub period: savespace_core::budget::Period,
+    /// The plans plus carried amounts, over planned flexible categories, or
+    /// the spending plan.
     pub plan: i64,
-    /// Left of those plans.
+    /// Left of the plan.
     pub left: i64,
 }
 
@@ -78,10 +85,8 @@ pub async fn today(conn: &mut sqlx::PgConnection) -> Result<Day, sqlx::Error> {
 }
 
 /// The Monday of `day`'s week.
-pub fn week_start(day: Day) -> Day {
-    // 1970-01-01 was a Thursday: day 0 is weekday 3 (Monday = 0).
-    let weekday = (day.0 + 3).rem_euclid(7);
-    day.plus_days(-weekday)
+pub const fn week_start(day: Day) -> Day {
+    day.week_start()
 }
 
 /// The household currency.
@@ -287,13 +292,25 @@ pub async fn build(
     let (year, m, d) = today.ymd();
     let month_start = Day::from_ymd(year, m, 1).unwrap_or(today);
     let days = savespace_core::date::days_in_month(year, m);
-    let month = month.filter(|x| x.plan > 0).map(|x| MonthFacts {
-        month_start,
-        day: d,
-        days,
-        plan: x.plan,
-        spent: x.plan - x.left,
-        left: x.left,
+    let month = month.filter(|x| x.plan > 0).map(|x| {
+        let (start, day, days) = match x.period {
+            savespace_core::budget::Period::Month => (month_start, d, days),
+            savespace_core::budget::Period::Week => {
+                let monday = week_start(today);
+                // 1 to 7.
+                let day = u8::try_from(monday.days_until(today) + 1).unwrap_or(1);
+                (monday, day, 7)
+            }
+        };
+        MonthFacts {
+            period: x.period,
+            start,
+            day,
+            days,
+            plan: x.plan,
+            spent: x.plan - x.left,
+            left: x.left,
+        }
     });
 
     let month_end = month_start.plus_months(1).plus_days(-1);

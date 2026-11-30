@@ -177,6 +177,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/budget_settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Changes the budget style or the period of the spending plan. */
+        patch: operations["set_settings"];
+        trace?: never;
+    };
     "/budgets/{month}": {
         parameters: {
             query?: never;
@@ -662,6 +679,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/spending": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Gets the spending plan for the period that contains a day, in the
+         *     household's period (week or month).
+         */
+        get: operations["get_spending"];
+        /**
+         * Sets the spending plan (the one number) from a period on, in the
+         *     household's period.
+         */
+        put: operations["set_spending_plan"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/transactions": {
         parameters: {
             query?: never;
@@ -829,6 +870,13 @@ export interface components {
              */
             spent_minor: number;
         };
+        /** @description Budget settings. A field that is not in the body does not change. */
+        BudgetSettingsRequest: {
+            /** @description The period of the spending plan: `week` (Monday to Sunday) or `month`. */
+            period?: string | null;
+            /** @description `categories` (a plan per category) or `simple` (one spending plan). */
+            style?: string | null;
+        };
         /** @description The calm state and the facts behind it. */
         CalmState: {
             /**
@@ -910,6 +958,16 @@ export interface components {
         CategoryList: {
             /** @description The categories. */
             data: components["schemas"]["Category"][];
+        };
+        /** @description Spent in one flexible category. */
+        CategorySpent: {
+            /** @description The category ID (`cat_…`). */
+            category_id: string;
+            /**
+             * Format: int64
+             * @description Spent. Negative if refunds were larger.
+             */
+            spent_minor: number;
         };
         /** @description A WebAuthn challenge. */
         Challenge: {
@@ -1125,6 +1183,13 @@ export interface components {
             month: string;
             /** @description The non-monthly bucket, year to date. */
             non_monthly: components["schemas"]["BucketTotals"];
+            /** @description The period of the spending plan: `week` or `month`. */
+            period: string;
+            /**
+             * @description The budget style: `categories` (a plan per category) or `simple` (one
+             *     spending plan).
+             */
+            style: string;
             /**
              * Format: int64
              * @description Spent this month without a category.
@@ -1380,6 +1445,21 @@ export interface components {
             /** @description `correct`, `wrong`, or null to clear the review. */
             verdict?: string | null;
         };
+        /** @description A spending plan change. */
+        SetSpendingPlanRequest: {
+            /**
+             * Format: date
+             * @description A day in the first period of the plan (`YYYY-MM-DD`). The plan
+             *     applies from the start of that period on.
+             */
+            from: string;
+            /**
+             * Format: int64
+             * @description The plan in minor units for each period. `null` ends the plan from
+             *     that period.
+             */
+            plan_minor?: number | null;
+        };
         /** @description Finish owner setup. */
         SetupFinishRequest: {
             /** @description The ID from the start response. */
@@ -1400,6 +1480,57 @@ export interface components {
         SetupStatus: {
             /** @description True if the server has a setup code and no owner exists yet. */
             setup_open: boolean;
+        };
+        /**
+         * @description The spending plan for one period: one number for day-to-day spending
+         *     (RFC 0002).
+         */
+        SpendingPeriod: {
+            /** @description Spent per flexible category in this period, largest first. */
+            categories: components["schemas"]["CategorySpent"][];
+            /**
+             * Format: int32
+             * @description Days left, today included. `null` if today is not in the period.
+             */
+            days_left?: number | null;
+            /**
+             * Format: date
+             * @description The last day of the period (`YYYY-MM-DD`).
+             */
+            end: string;
+            /**
+             * Format: int64
+             * @description Plan minus spent. Negative means more than planned. `null` if no plan.
+             */
+            left_minor?: number | null;
+            /**
+             * Format: int64
+             * @description The part of `spent_minor` with no category.
+             */
+            no_category_minor: number;
+            /** @description `week` (Monday to Sunday) or `month`. */
+            period: string;
+            /**
+             * Format: int64
+             * @description The plan for this period. `null` if no plan.
+             */
+            plan_minor?: number | null;
+            /**
+             * Format: int64
+             * @description Spent in the period before.
+             */
+            previous_spent_minor: number;
+            /**
+             * Format: int64
+             * @description Spent: flexible categories, plus money out with no category that is
+             *     not a recurring charge.
+             */
+            spent_minor: number;
+            /**
+             * Format: date
+             * @description The first day of the period (`YYYY-MM-DD`).
+             */
+            start: string;
         };
         /** @description One part of a split. */
         Split: {
@@ -1798,6 +1929,35 @@ export interface operations {
                 };
             };
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    set_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BudgetSettingsRequest"];
+            };
+        };
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            "4XX": {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2794,6 +2954,65 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    get_spending: {
+        parameters: {
+            query?: {
+                /** @description A day in the period (`YYYY-MM-DD`). Default: today. */
+                date?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpendingPeriod"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    set_spending_plan: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetSpendingPlanRequest"];
+            };
+        };
         responses: {
             204: {
                 headers: {

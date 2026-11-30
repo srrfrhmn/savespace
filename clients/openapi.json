@@ -304,6 +304,37 @@
         }
       }
     },
+    "/budget_settings": {
+      "patch": {
+        "tags": [
+          "budget"
+        ],
+        "summary": "Changes the budget style or the period of the spending plan.",
+        "operationId": "set_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BudgetSettingsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {},
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/budgets/{month}": {
       "get": {
         "tags": [
@@ -1480,6 +1511,75 @@
         }
       }
     },
+    "/spending": {
+      "get": {
+        "tags": [
+          "budget"
+        ],
+        "summary": "Gets the spending plan for the period that contains a day, in the\nhousehold's period (week or month).",
+        "operationId": "get_spending",
+        "parameters": [
+          {
+            "name": "date",
+            "in": "query",
+            "description": "A day in the period (`YYYY-MM-DD`). Default: today.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SpendingPeriod"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "budget"
+        ],
+        "summary": "Sets the spending plan (the one number) from a period on, in the\nhousehold's period.",
+        "operationId": "set_spending_plan",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetSpendingPlanRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {},
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/transactions": {
       "get": {
         "tags": [
@@ -1973,6 +2073,27 @@
           }
         }
       },
+      "BudgetSettingsRequest": {
+        "type": "object",
+        "description": "Budget settings. A field that is not in the body does not change.",
+        "properties": {
+          "period": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The period of the spending plan: `week` (Monday to Sunday) or `month`."
+          },
+          "style": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`categories` (a plan per category) or `simple` (one spending plan)."
+          }
+        },
+        "additionalProperties": false
+      },
       "CalmState": {
         "type": "object",
         "description": "The calm state and the facts behind it.",
@@ -2118,6 +2239,25 @@
               "$ref": "#/components/schemas/Category"
             },
             "description": "The categories."
+          }
+        }
+      },
+      "CategorySpent": {
+        "type": "object",
+        "description": "Spent in one flexible category.",
+        "required": [
+          "category_id",
+          "spent_minor"
+        ],
+        "properties": {
+          "category_id": {
+            "type": "string",
+            "description": "The category ID (`cat_…`)."
+          },
+          "spent_minor": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Spent. Negative if refunds were larger."
           }
         }
       },
@@ -2587,6 +2727,8 @@
         "required": [
           "month",
           "currency",
+          "style",
+          "period",
           "categories",
           "fixed",
           "flex",
@@ -2637,6 +2779,14 @@
           "non_monthly": {
             "$ref": "#/components/schemas/BucketTotals",
             "description": "The non-monthly bucket, year to date."
+          },
+          "period": {
+            "type": "string",
+            "description": "The period of the spending plan: `week` or `month`."
+          },
+          "style": {
+            "type": "string",
+            "description": "The budget style: `categories` (a plan per category) or `simple` (one\nspending plan)."
           },
           "uncategorized_minor": {
             "type": "integer",
@@ -3181,6 +3331,29 @@
         },
         "additionalProperties": false
       },
+      "SetSpendingPlanRequest": {
+        "type": "object",
+        "description": "A spending plan change.",
+        "required": [
+          "from"
+        ],
+        "properties": {
+          "from": {
+            "type": "string",
+            "format": "date",
+            "description": "A day in the first period of the plan (`YYYY-MM-DD`). The plan\napplies from the start of that period on."
+          },
+          "plan_minor": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The plan in minor units for each period. `null` ends the plan from\nthat period."
+          }
+        },
+        "additionalProperties": false
+      },
       "SetupFinishRequest": {
         "type": "object",
         "description": "Finish owner setup.",
@@ -3232,6 +3405,81 @@
           "setup_open": {
             "type": "boolean",
             "description": "True if the server has a setup code and no owner exists yet."
+          }
+        }
+      },
+      "SpendingPeriod": {
+        "type": "object",
+        "description": "The spending plan for one period: one number for day-to-day spending\n(RFC 0002).",
+        "required": [
+          "period",
+          "start",
+          "end",
+          "spent_minor",
+          "no_category_minor",
+          "previous_spent_minor",
+          "categories"
+        ],
+        "properties": {
+          "categories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CategorySpent"
+            },
+            "description": "Spent per flexible category in this period, largest first."
+          },
+          "days_left": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Days left, today included. `null` if today is not in the period."
+          },
+          "end": {
+            "type": "string",
+            "format": "date",
+            "description": "The last day of the period (`YYYY-MM-DD`)."
+          },
+          "left_minor": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Plan minus spent. Negative means more than planned. `null` if no plan."
+          },
+          "no_category_minor": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The part of `spent_minor` with no category."
+          },
+          "period": {
+            "type": "string",
+            "description": "`week` (Monday to Sunday) or `month`."
+          },
+          "plan_minor": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The plan for this period. `null` if no plan."
+          },
+          "previous_spent_minor": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Spent in the period before."
+          },
+          "spent_minor": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Spent: flexible categories, plus money out with no category that is\nnot a recurring charge."
+          },
+          "start": {
+            "type": "string",
+            "format": "date",
+            "description": "The first day of the period (`YYYY-MM-DD`)."
           }
         }
       },

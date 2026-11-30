@@ -5,7 +5,7 @@
 
 #![expect(clippy::unwrap_used, reason = "tests")]
 
-use domain_ledger::budget::{CategoryBudget, PlanChange};
+use domain_ledger::budget::{BudgetSettings, CategoryBudget, PlanChange};
 use domain_ledger::{LedgerError, LedgerService, NewSplit};
 use jiff::civil::{Date, date};
 use sqlx::postgres::PgPoolOptions;
@@ -362,4 +362,238 @@ async fn calm_state_for_the_current_month(admin: PgPool) {
     assert_eq!(with_available(341_973, Some(391_973)).await, 341_973);
     assert_eq!(with_available(341_973, Some(300_000)).await, 300_000);
     assert_eq!(with_available(341_973, None).await, 341_973);
+}
+
+/// RFC 0002: one spending plan. It counts flexible categories and money out
+/// with no category, but not bills, yearly costs, money in, recurring
+/// charges, or hidden transactions.
+#[sqlx::test(migrator = "platform_db::MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn simple_style_counts_one_spending_plan(admin: PgPool) {
+    let svc = LedgerService::new(runtime_pool(&admin).await);
+    let h = household(&admin).await;
+    let (march, april, may) = (date(2026, 3, 1), date(2026, 4, 1), date(2026, 5, 1));
+    let on = date(2026, 3, 10);
+
+    txn(&admin, h, on, -3000, Some("groceries")).await;
+    txn(&admin, h, on, 500, Some("groceries")).await; // a refund
+    txn(&admin, h, on, -180_000, Some("housing")).await; // fixed: not counted
+    txn(&admin, h, on, -50_000, Some("travel")).await; // yearly: not counted
+    txn(&admin, h, on, -2000, None).await; // no category: counted
+    txn(&admin, h, on, 100_000, None).await; // money in: not counted
+    let hidden = txn(&admin, h, on, -700, None).await;
+    let recategorized = txn(&admin, h, on, -1000, None).await;
+    let recurring = txn(&admin, h, on, -9000, None).await;
+    sqlx::query(
+        "INSERT INTO app.user_overrides (transaction_id, household_id, hidden, category_id) \
+         VALUES ($1, $3, true, NULL), \
+                ($2, $3, false, (SELECT id FROM app.categories \
+                                 WHERE household_id = $3 AND key = 'dining'))",
+    )
+    .bind(hidden)
+    .bind(recategorized)
+    .bind(h.household)
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "WITH m AS (INSERT INTO app.merchants (household_id, key, name) \
+                    VALUES ($1, 'gym', 'Gym') RETURNING id), \
+         s AS (INSERT INTO app.recurring_series (household_id, merchant_id, direction, \
+                 currency, cadence, amount_minor, spread_minor, last_date, next_date, \
+                 occurrences, confidence_bp, active) \
+               SELECT $1, id, 'out', 'USD', 'monthly', -9000, 0, '2026-03-10', '2026-04-10', \
+                 3, 9500, true FROM m RETURNING id) \
+         UPDATE app.transactions SET recurring_series_id = (SELECT id FROM s) WHERE id = $2",
+    )
+    .bind(h.household)
+    .bind(recurring)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    // The next Monday: in March, but in the next week.
+    txn(&admin, h, date(2026, 3, 16), -400, Some("groceries")).await;
+    let spending = |on: Date| {
+        let svc = svc.clone();
+        async move { svc.spending_period(h.household, Some(on)).await.unwrap() }
+    };
+
+    // No plan yet: the spending is there, so the page can show it.
+    let s = spending(on).await;
+    assert_eq!(
+        svc.budget_month(h.household, march).await.unwrap().style,
+        "categories"
+    );
+    assert_eq!(
+        (s.period, s.start, s.end, s.plan, s.left),
+        ("month", march, date(2026, 3, 31), None, None)
+    );
+    assert_eq!((s.spent, s.no_category), (2500 + 1000 + 2000 + 400, 2000));
+
+    // A monthly plan applies from its month until a later month changes it.
+    svc.set_spending_plan(h.household, date(2026, 3, 15), Some(10_000))
+        .await
+        .unwrap();
+    svc.set_spending_plan(h.household, may, None).await.unwrap();
+    let s = spending(on).await;
+    assert_eq!((s.plan, s.left), (Some(10_000), Some(4100)));
+    let s = spending(april).await;
+    assert_eq!(
+        (s.plan, s.spent, s.left, s.previous_spent),
+        (Some(10_000), 0, Some(10_000), 5900)
+    );
+    assert_eq!(spending(may).await.plan, None);
+
+    // Weekly: Monday to Sunday. Weekly plans are kept apart from monthly ones.
+    svc.set_settings(
+        h.household,
+        &BudgetSettings {
+            style: Some("simple".into()),
+            period: Some("week".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(spending(on).await.plan, None, "no weekly plan yet");
+    svc.set_spending_plan(h.household, date(2026, 3, 11), Some(6000))
+        .await
+        .unwrap();
+    let s = spending(on).await;
+    assert_eq!(
+        (s.period, s.start, s.end, s.spent, s.left),
+        ("week", date(2026, 3, 9), date(2026, 3, 15), 5500, Some(500))
+    );
+    let (groceries, dining) = (
+        category(&admin, h, "groceries").await,
+        category(&admin, h, "dining").await,
+    );
+    assert_eq!(s.by_category, [(groceries, 2500), (dining, 1000)]);
+    let s = spending(date(2026, 3, 22)).await;
+    assert_eq!(
+        (s.start, s.plan, s.spent, s.previous_spent, s.days_left),
+        (date(2026, 3, 16), Some(6000), 400, 5500, None)
+    );
+    let b = svc.budget_month(h.household, march).await.unwrap();
+    assert_eq!((b.style.as_str(), b.period), ("simple", "week"));
+
+    // Back to monthly: the monthly plan is still there.
+    svc.set_settings(
+        h.household,
+        &BudgetSettings {
+            style: None,
+            period: Some("month".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(spending(on).await.plan, Some(10_000));
+
+    // One audit row per change. Same value again: no row.
+    svc.set_settings(
+        h.household,
+        &BudgetSettings {
+            style: Some("simple".into()),
+            period: Some("month".into()),
+        },
+    )
+    .await
+    .unwrap();
+    let audits: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM app.audit_log WHERE action LIKE 'budget.%' ORDER BY id",
+    )
+    .fetch_all(&admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        audits,
+        [
+            "budget.style_changed",
+            "budget.period_changed",
+            "budget.period_changed"
+        ]
+    );
+    for (style, period, code) in [
+        (Some("envelopes"), None, "style_invalid"),
+        (None, Some("year"), "period_invalid"),
+    ] {
+        let change = BudgetSettings {
+            style: style.map(Into::into),
+            period: period.map(Into::into),
+        };
+        assert!(matches!(
+            svc.set_settings(h.household, &change).await,
+            Err(LedgerError::Invalid { code: c, .. }) if c == code
+        ));
+    }
+
+    // Another household sees no plan.
+    let other = household(&admin).await;
+    let s = svc
+        .spending_period(other.household, Some(on))
+        .await
+        .unwrap();
+    assert_eq!((s.period, s.plan, s.spent), ("month", None, 0));
+}
+
+/// RFC 0002: in the simple style the calm state uses what is left of the
+/// spending plan in the current period.
+#[sqlx::test(migrator = "platform_db::MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn simple_style_feeds_the_calm_state(admin: PgPool) {
+    let svc = LedgerService::new(runtime_pool(&admin).await);
+    let h = household(&admin).await; // $1,000 cash, no bills
+    let groceries = category(&admin, h, "groceries").await;
+    let today = jiff::ZonedDateTime::now()
+        .with_time_zone(jiff::tz::TimeZone::get("America/New_York").unwrap())
+        .date();
+    let this_month = today.first_of_month();
+    let calm = || {
+        let svc = svc.clone();
+        async move {
+            svc.budget_month(h.household, this_month)
+                .await
+                .unwrap()
+                .calm
+                .unwrap()
+        }
+    };
+    let settings = |style: &str, period: &str| BudgetSettings {
+        style: Some(style.into()),
+        period: Some(period.into()),
+    };
+    svc.set_plan(h.household, groceries, this_month, plan(30_000))
+        .await
+        .unwrap();
+    svc.set_spending_plan(h.household, today, Some(150_000))
+        .await
+        .unwrap();
+
+    // Categories style: the category plan counts.
+    let c = calm().await;
+    assert_eq!((c.state, c.flex_left), ("covered", 30_000));
+
+    // Simple style: the spending plan counts, and $1,500 is more than the cash.
+    svc.set_settings(h.household, &settings("simple", "month"))
+        .await
+        .unwrap();
+    let c = calm().await;
+    assert_eq!((c.state, c.flex_left), ("tight", 150_000));
+
+    // Weekly: this week's plan counts.
+    svc.set_settings(h.household, &settings("simple", "week"))
+        .await
+        .unwrap();
+    svc.set_spending_plan(h.household, today, Some(20_000))
+        .await
+        .unwrap();
+    let c = calm().await;
+    assert_eq!((c.state, c.flex_left), ("covered", 20_000));
+
+    // Simple style without a plan: cash and bills only.
+    svc.set_spending_plan(h.household, today, None)
+        .await
+        .unwrap();
+    let c = calm().await;
+    assert_eq!((c.state, c.flex_left), ("covered", 0));
 }

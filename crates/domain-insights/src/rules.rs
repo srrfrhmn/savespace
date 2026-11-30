@@ -1,6 +1,7 @@
 //! Insight rules (design doc §7.4). Rules are Rust code: each one reads the
 //! fact set and returns zero or more candidates. Templates only (D10).
 
+use savespace_core::budget::Period;
 use savespace_core::recurring::{Cadence, EXPECTED_CONFIDENCE, amount_fits};
 use savespace_core::stats::{mad, median};
 use savespace_core::{Currency, Day};
@@ -26,11 +27,13 @@ pub struct WeekFacts {
 /// The flexible budget this month.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MonthFacts {
-    /// The first day of the month.
-    pub month_start: Day,
-    /// Today's day of the month, from 1.
+    /// The period of the plan: a month, or a week (RFC 0002).
+    pub period: Period,
+    /// The first day of the period.
+    pub start: Day,
+    /// Today's day of the period, from 1.
     pub day: u8,
-    /// Days in the month.
+    /// Days in the period.
     pub days: u8,
     /// The flexible plan (sum over categories with a plan).
     pub plan: i64,
@@ -122,6 +125,7 @@ pub fn registry() -> Vec<Box<dyn InsightRule>> {
         Box::new(WeekBelowUsual),
         Box::new(WeekAboveUsual),
         Box::new(MonthOnTrack),
+        Box::new(WeekOnTrack),
         Box::new(RecurringExpected),
         Box::new(RecurringHigher),
         Box::new(RecurringUpcoming),
@@ -280,6 +284,86 @@ impl InsightRule for WeekAboveUsual {
     }
 }
 
+/// On track for the spending plan of the period (§7.4.2): spent so far is at
+/// most 5% over a linear pace, and nothing is over the plan.
+fn on_track(rule: &dyn InsightRule, f: &FactSet, period: Period) -> Vec<Candidate> {
+    let Some(m) = f.month.filter(|m| m.period == period) else {
+        return Vec::new();
+    };
+    // A pace needs a few days: from the 3rd of a month, from Tuesday.
+    let min_day = match period {
+        Period::Month => 3,
+        Period::Week => 2,
+    };
+    if m.plan <= 0 || m.left < 0 || m.day < min_day {
+        return Vec::new();
+    }
+    let expected = i128::from(m.plan) * i128::from(m.day) / i128::from(m.days.max(1));
+    // spent ≤ expected × 1.05
+    if i128::from(m.spent) * 100 > expected * 105 {
+        return Vec::new();
+    }
+    let days_left = m.days.saturating_sub(m.day).saturating_add(1);
+    let left = money(m.left, f.currency);
+    let days = if days_left == 1 {
+        "1 day".to_owned()
+    } else {
+        format!("{days_left} days")
+    };
+    let (scope, text, facts) = match period {
+        Period::Month => {
+            let (y, mo, _) = m.start.ymd();
+            (
+                format!("month:{y:04}-{mo:02}"),
+                format!("You are on track for your monthly budget. {left} left for {days}."),
+                vec![
+                    fact(
+                        "mtd_flex_spend_minor",
+                        "Flexible spending this month",
+                        money(m.spent, f.currency),
+                    ),
+                    fact(
+                        "flex_plan_minor",
+                        "Flexible plan this month",
+                        money(m.plan, f.currency),
+                    ),
+                    fact("flex_left_minor", "Left of the flexible plan", left),
+                    fact("days_left", "Days left in the month", days_left.to_string()),
+                ],
+            )
+        }
+        Period::Week => (
+            format!("week:{}", short_iso(m.start)),
+            format!("You are on track for your weekly budget. {left} left for {days}."),
+            vec![
+                fact(
+                    "wtd_spend_minor",
+                    "Spending this week",
+                    money(m.spent, f.currency),
+                ),
+                fact(
+                    "plan_minor",
+                    "Spending plan this week",
+                    money(m.plan, f.currency),
+                ),
+                fact("left_minor", "Left of the spending plan", left),
+                fact("days_left", "Days left in the week", days_left.to_string()),
+            ],
+        ),
+    };
+    vec![Candidate {
+        rule_id: rule.id(),
+        rule_version: rule.version(),
+        kind: rule.kind(),
+        scope,
+        text,
+        facts,
+        confidence_bp: 9000,
+        relevance_bp: 5000,
+        transaction_id: None,
+    }]
+}
+
 /// `budget.month_on_track` (reassurance, §7.4.2). Expected spend uses a
 /// linear pace (the fallback in §7.4.2).
 struct MonthOnTrack;
@@ -295,47 +379,26 @@ impl InsightRule for MonthOnTrack {
         Kind::Reassurance
     }
     fn evaluate(&self, f: &FactSet) -> Vec<Candidate> {
-        let Some(m) = f.month else { return Vec::new() };
-        if m.plan <= 0 || m.left < 0 || m.day < 3 {
-            return Vec::new();
-        }
-        let expected = i128::from(m.plan) * i128::from(m.day) / i128::from(m.days.max(1));
-        // spent ≤ expected × 1.05
-        if i128::from(m.spent) * 100 > expected * 105 {
-            return Vec::new();
-        }
-        let days_left = m.days.saturating_sub(m.day).saturating_add(1);
-        let left = money(m.left, f.currency);
-        let days = if days_left == 1 {
-            "1 day".to_owned()
-        } else {
-            format!("{days_left} days")
-        };
-        let (y, mo, _) = m.month_start.ymd();
-        vec![Candidate {
-            rule_id: self.id(),
-            rule_version: self.version(),
-            kind: self.kind(),
-            scope: format!("month:{y:04}-{mo:02}"),
-            text: format!("You are on track for your monthly budget. {left} left for {days}."),
-            facts: vec![
-                fact(
-                    "mtd_flex_spend_minor",
-                    "Flexible spending this month",
-                    money(m.spent, f.currency),
-                ),
-                fact(
-                    "flex_plan_minor",
-                    "Flexible plan this month",
-                    money(m.plan, f.currency),
-                ),
-                fact("flex_left_minor", "Left of the flexible plan", left),
-                fact("days_left", "Days left in the month", days_left.to_string()),
-            ],
-            confidence_bp: 9000,
-            relevance_bp: 5000,
-            transaction_id: None,
-        }]
+        on_track(self, f, Period::Month)
+    }
+}
+
+/// `budget.week_on_track` (reassurance, RFC 0002): the weekly spending plan,
+/// Monday to Sunday, with the same linear pace.
+struct WeekOnTrack;
+
+impl InsightRule for WeekOnTrack {
+    fn id(&self) -> &'static str {
+        "budget.week_on_track"
+    }
+    fn version(&self) -> u16 {
+        1
+    }
+    fn kind(&self) -> Kind {
+        Kind::Reassurance
+    }
+    fn evaluate(&self, f: &FactSet) -> Vec<Candidate> {
+        on_track(self, f, Period::Week)
     }
 }
 

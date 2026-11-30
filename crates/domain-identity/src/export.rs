@@ -42,6 +42,7 @@ const TABLES: &[(&str, &str)] = &[
     ("merchants", "to_jsonb(t) FROM app.merchants t"),
     ("rules", "to_jsonb(t) FROM app.rules t"),
     ("budgets", "to_jsonb(t) FROM app.budgets t"),
+    ("spending_plans", "to_jsonb(t) FROM app.spending_plans t"),
     ("recurring", "to_jsonb(t) FROM app.recurring_series t"),
     ("insights", "to_jsonb(t) FROM app.insights t"),
     (

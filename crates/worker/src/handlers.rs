@@ -12,7 +12,7 @@ use std::time::Duration;
 use anyhow::Context;
 use domain_categorize::CategorizeService;
 use domain_insights::InsightService;
-use domain_insights::facts::MonthInput;
+use domain_insights::facts::{MonthInput, Period};
 use domain_ledger::LedgerService;
 use domain_notify::NotifyService;
 use domain_recurring::RecurringService;
@@ -201,27 +201,35 @@ async fn detect_recurring(ctx: Arc<Ctx>, job: Job) -> anyhow::Result<()> {
 
 /// `insights.household`: runs the insight pipeline (design doc §7.2). The
 /// flexible plan numbers come from the budget, so insights match the Budget
-/// page.
+/// page: the spending plan in the simple style (RFC 0002), else the flexible
+/// category plans.
 async fn generate_insights(ctx: Arc<Ctx>, job: Job) -> anyhow::Result<()> {
     let household_id = household_of(&job)?;
     let month = ctx.insights.local_month(household_id).await?;
     let budget = ctx.ledger.budget_month(household_id, month).await?;
-    let planned: Vec<_> = budget
-        .categories
-        .iter()
-        .filter(|c| c.kind == "flex" && c.plan.is_some())
-        .collect();
-    let input = MonthInput {
-        plan: planned
+    let input = if budget.style == "simple" {
+        let spending = ctx.ledger.spending_period(household_id, None).await?;
+        let period = Period::parse(spending.period).unwrap_or(Period::Month);
+        spending
+            .plan
+            .zip(spending.left)
+            .map(|(plan, left)| MonthInput { period, plan, left })
+    } else {
+        let planned: Vec<_> = budget
+            .categories
             .iter()
-            .map(|c| c.plan.unwrap_or(0) + c.carried)
-            .sum(),
-        left: budget.flex.left,
+            .filter(|c| c.kind == "flex" && c.plan.is_some())
+            .collect();
+        (!planned.is_empty()).then(|| MonthInput {
+            period: Period::Month,
+            plan: planned
+                .iter()
+                .map(|c| c.plan.unwrap_or(0) + c.carried)
+                .sum(),
+            left: budget.flex.left,
+        })
     };
-    let outcome = ctx
-        .insights
-        .generate(household_id, (!planned.is_empty()).then_some(input))
-        .await?;
+    let outcome = ctx.insights.generate(household_id, input).await?;
     tracing::info!(
         created = outcome.created,
         refreshed = outcome.refreshed,
