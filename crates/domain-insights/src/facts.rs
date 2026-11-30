@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 
+use savespace_core::budget;
 use savespace_core::recurring::{Cadence, EXPECTED_CONFIDENCE};
 use savespace_core::{Currency, Day};
 use uuid::Uuid;
@@ -158,7 +159,8 @@ type ChargeRow = (
     i32,
 );
 
-/// Expected charges: the next 7 days, and today to the end of the month.
+/// Expected charges: the next 7 days (`upcoming`), and the bill window from
+/// today to [`budget::bills_until`] (`bills`).
 async fn expected_bills(
     conn: &mut sqlx::PgConnection,
     currency: Currency,
@@ -175,6 +177,7 @@ async fn expected_bills(
     .bind(currency.code())
     .fetch_all(conn)
     .await?;
+    let until = budget::bills_until(today, month_end);
     let mut upcoming = Vec::new();
     let mut bills = Vec::new();
     for (id, merchant, cadence, amount, next) in series {
@@ -183,7 +186,7 @@ async fn expected_bills(
         };
         let mut date = day_of(next.to_jiff());
         let mut guard = 0;
-        while date <= month_end.max(today.plus_days(7)) && guard < 64 {
+        while date <= until.max(today.plus_days(7)) && guard < 64 {
             let bill = Upcoming {
                 series_id: id,
                 merchant: merchant.clone(),
@@ -193,7 +196,7 @@ async fn expected_bills(
             if date >= today && date <= today.plus_days(7) {
                 upcoming.push(bill.clone());
             }
-            if date >= today && date <= month_end {
+            if date >= today && date <= until {
                 bills.push(bill);
             }
             date = cadence.next_after(date);
