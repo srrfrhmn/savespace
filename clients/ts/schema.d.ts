@@ -850,7 +850,8 @@ export interface components {
             state: string;
             /**
              * Format: date
-             * @description The last day the bills cover (`YYYY-MM-DD`).
+             * @description The last day of the bill window (`YYYY-MM-DD`): the end of the month,
+             *     or 7 days from today if that is later.
              */
             until: string;
         };

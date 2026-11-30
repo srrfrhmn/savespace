@@ -102,7 +102,8 @@ pub struct CalmState {
     pub bills_minor: i64,
     /// Left of the flexible plan.
     pub flex_left_minor: i64,
-    /// The last day the bills cover (`YYYY-MM-DD`).
+    /// The last day of the bill window (`YYYY-MM-DD`): the end of the month,
+    /// or 7 days from today if that is later.
     #[schema(value_type = String, format = Date)]
     pub until: jiff::civil::Date,
 }
