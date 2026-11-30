@@ -4,11 +4,15 @@ import { type FormEvent, useId, useState } from "react";
 import { meQuery } from "../auth/session";
 import { CalmCard } from "../budget/calm";
 import {
+  type BudgetStyle,
   budgetQuery,
   type CategoryBudget,
+  type MonthBudget,
   monthKey,
   monthLabel,
+  setBudgetStyle,
   setPlan,
+  setSpendingPlan,
   shiftMonth,
 } from "../budget/data";
 import { money, parseAmount } from "../format";
@@ -60,7 +64,13 @@ export function Budget() {
         <CalmCard calm={b.calm} currency={b.currency} calmMode={me?.calm_mode ?? false} />
       ) : null}
 
-      {b ? (
+      {b ? <StyleChoice style={b.style} onMessage={setMessage} /> : null}
+
+      {b?.style === "simple" ? (
+        <SimpleBudget b={b} month={month} current={month === current} names={names} />
+      ) : null}
+
+      {b && b.style !== "simple" ? (
         <p>
           Money in this month: {money(b.income_minor, b.currency)}.
           {b.uncategorized_minor > 0
@@ -69,7 +79,7 @@ export function Budget() {
         </p>
       ) : null}
 
-      {b
+      {b && b.style !== "simple"
         ? BUCKETS.map((bucket) => {
             const rows = b.categories.filter((c) => c.kind === bucket.kind);
             const totals = b[bucket.kind];
@@ -255,6 +265,241 @@ function PlanEditor({
             variant="quiet"
             isPending={busy}
             onPress={() => save(null, `The plan for ${name} ends from ${monthLabel(month)}.`)}
+          >
+            Remove plan
+          </Button>
+        ) : null}
+        <Button variant="quiet" onPress={() => onDone(null)}>
+          Cancel
+        </Button>
+      </div>
+      <Notice tone="problem">{error}</Notice>
+    </form>
+  );
+}
+
+/** The budget style (RFC 0002): one number, or a plan per category. */
+function StyleChoice({
+  style,
+  onMessage,
+}: {
+  style: string;
+  onMessage: (message: string | null) => void;
+}) {
+  const queryClient = useQueryClient();
+  // Optimistic: the choice moves at once and moves back if the save fails.
+  const [pending, setPending] = useState<BudgetStyle | null>(null);
+
+  async function choose(next: BudgetStyle) {
+    if (pending) {
+      return;
+    }
+    setPending(next);
+    onMessage(null);
+    try {
+      await setBudgetStyle(next);
+      await queryClient.invalidateQueries({ queryKey: ["budget"] });
+      onMessage(
+        next === "simple"
+          ? "Saved. Your budget is one number now. Your category plans stay saved."
+          : "Saved. Your budget uses a plan for each category.",
+      );
+    } catch (e) {
+      onMessage(describeError(e));
+    } finally {
+      setPending(null);
+    }
+  }
+
+  return (
+    <fieldset className="verdict">
+      <legend>Budget style</legend>
+      {(
+        [
+          ["simple", "One number"],
+          ["categories", "By category"],
+        ] as const
+      ).map(([value, label]) => (
+        <label key={value} className="check">
+          <input
+            type="radio"
+            name="budget-style"
+            value={value}
+            checked={(pending ?? style) === value}
+            onChange={() => void choose(value)}
+          />
+          {label}
+        </label>
+      ))}
+    </fieldset>
+  );
+}
+
+/** Days left in the current month, today included. */
+function daysLeft(): number {
+  const now = new Date();
+  const last = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+  return last - now.getDate() + 1;
+}
+
+/** The one number (RFC 0002): one spending plan for day-to-day spending. */
+function SimpleBudget({
+  b,
+  month,
+  current,
+  names,
+}: {
+  b: MonthBudget;
+  month: string;
+  current: boolean;
+  names: Map<string, string>;
+}) {
+  const s = b.spending;
+  const c = b.currency;
+  const hasPlan = s.plan_minor !== null && s.plan_minor !== undefined;
+  const previous = useQuery({ ...budgetQuery(shiftMonth(month, -1)), enabled: !hasPlan });
+  const [editing, setEditing] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+
+  let line: string;
+  if (!hasPlan) {
+    const last = previous.data?.spending.spent_minor ?? 0;
+    line = "You can set one number for day-to-day spending.";
+    if (last > 0) {
+      line += ` Last month: ${money(last, c)}.`;
+    }
+  } else {
+    const left = s.left_minor ?? 0;
+    const days = current ? daysLeft() : 0;
+    const forDays = days > 0 ? ` for ${days} ${days === 1 ? "day" : "days"}` : "";
+    line =
+      left >= 0
+        ? `${spentText(s.spent_minor, c)} of ${money(s.plan_minor, c)}. ${money(left, c)} left${forDays}.`
+        : `${spentText(s.spent_minor, c)} of ${money(s.plan_minor, c)}. ${money(-left, c)} more than planned.`;
+  }
+
+  const rows = b.categories
+    .filter((r) => r.kind === "flex" && r.spent_minor !== 0)
+    .map((r) => ({ name: names.get(r.category_id) ?? "Category", spent: r.spent_minor }));
+  if (s.no_category_minor > 0) {
+    rows.push({ name: "No category", spent: s.no_category_minor });
+  }
+  rows.sort((x, y) => y.spent - x.spent);
+
+  return (
+    <>
+      <section className="card" aria-labelledby="spending-h">
+        <h2 id="spending-h">Monthly spending plan</h2>
+        <p>{line}</p>
+        <Notice>{message}</Notice>
+        {editing ? (
+          <SpendingEditor
+            planMinor={hasPlan ? (s.plan_minor ?? null) : null}
+            currency={c}
+            month={month}
+            onDone={(text) => {
+              setEditing(false);
+              setMessage(text);
+            }}
+          />
+        ) : (
+          <Button
+            variant="quiet"
+            onPress={() => {
+              setEditing(true);
+              setMessage(null);
+            }}
+          >
+            Plan
+          </Button>
+        )}
+        <p className="meta">
+          Counted: day-to-day categories and spending without a category. Not counted: bills and
+          yearly costs. The money status checks your bills.
+        </p>
+      </section>
+
+      {rows.length > 0 ? (
+        <section className="card" aria-labelledby="where-h">
+          <h2 id="where-h">Where it went</h2>
+          <ul className="budget-rows">
+            {rows.map((r) => (
+              <li key={r.name}>
+                <div className="budget-row">
+                  <span className="budget-text">
+                    <strong>{r.name}</strong>
+                    <span className="meta">{spentText(r.spent, c)}</span>
+                  </span>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+    </>
+  );
+}
+
+function SpendingEditor({
+  planMinor,
+  currency,
+  month,
+  onDone,
+}: {
+  planMinor: number | null;
+  currency: string;
+  month: string;
+  onDone: (message: string | null) => void;
+}) {
+  const queryClient = useQueryClient();
+  const field = useId();
+  const [amount, setAmount] = useState(planMinor === null ? "" : money(planMinor, currency));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function save(plan: number | null, text: string) {
+    setBusy(true);
+    setError(null);
+    try {
+      await setSpendingPlan(month, plan);
+      await queryClient.invalidateQueries({ queryKey: ["budget"] });
+      onDone(text);
+    } catch (e) {
+      setError(describeError(e));
+      setBusy(false);
+    }
+  }
+
+  function submit(e: FormEvent) {
+    e.preventDefault();
+    const minor = parseAmount(amount, currency);
+    if (minor === null || minor < 0) {
+      setError("Enter an amount, for example 2500 or 2500.50.");
+      return;
+    }
+    void save(minor, `Saved. Your spending plan applies from ${monthLabel(month)} on.`);
+  }
+
+  return (
+    <form className="form budget-panel" onSubmit={submit} aria-label="Spending plan">
+      <div className="field">
+        <label htmlFor={`${field}-amount`}>Monthly spending plan</label>
+        <input
+          id={`${field}-amount`}
+          inputMode="decimal"
+          value={amount}
+          onChange={(e) => setAmount(e.target.value)}
+        />
+      </div>
+      <div className="actions">
+        <Button type="submit" isPending={busy}>
+          Save plan
+        </Button>
+        {planMinor !== null ? (
+          <Button
+            variant="quiet"
+            isPending={busy}
+            onPress={() => save(null, `Your spending plan ends from ${monthLabel(month)}.`)}
           >
             Remove plan
           </Button>

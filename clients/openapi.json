@@ -304,6 +304,37 @@
         }
       }
     },
+    "/budget_style": {
+      "put": {
+        "tags": [
+          "budget"
+        ],
+        "summary": "Sets the budget style.",
+        "operationId": "set_style",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetStyleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {},
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/budgets/{month}": {
       "get": {
         "tags": [
@@ -376,6 +407,48 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/SetPlanRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {},
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/budgets/{month}/spending": {
+      "put": {
+        "tags": [
+          "budget"
+        ],
+        "summary": "Sets the spending plan (the one number) from a month on.",
+        "operationId": "set_spending_plan",
+        "parameters": [
+          {
+            "name": "month",
+            "in": "path",
+            "description": "The month, `YYYY-MM`.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetSpendingPlanRequest"
               }
             }
           },
@@ -2587,6 +2660,8 @@
         "required": [
           "month",
           "currency",
+          "style",
+          "spending",
           "categories",
           "fixed",
           "flex",
@@ -2637,6 +2712,14 @@
           "non_monthly": {
             "$ref": "#/components/schemas/BucketTotals",
             "description": "The non-monthly bucket, year to date."
+          },
+          "spending": {
+            "$ref": "#/components/schemas/SpendingPlan",
+            "description": "The spending plan for this month, in every style."
+          },
+          "style": {
+            "type": "string",
+            "description": "The budget style: `categories` (a plan per category) or `simple` (one\nspending plan)."
           },
           "uncategorized_minor": {
             "type": "integer",
@@ -3181,6 +3264,35 @@
         },
         "additionalProperties": false
       },
+      "SetSpendingPlanRequest": {
+        "type": "object",
+        "description": "A spending plan change.",
+        "properties": {
+          "plan_minor": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The monthly plan in minor units, from this month on. `null` ends the\nplan from this month."
+          }
+        },
+        "additionalProperties": false
+      },
+      "SetStyleRequest": {
+        "type": "object",
+        "description": "The budget style.",
+        "required": [
+          "style"
+        ],
+        "properties": {
+          "style": {
+            "type": "string",
+            "description": "`categories` (a plan per category) or `simple` (one spending plan)."
+          }
+        },
+        "additionalProperties": false
+      },
       "SetupFinishRequest": {
         "type": "object",
         "description": "Finish owner setup.",
@@ -3232,6 +3344,42 @@
           "setup_open": {
             "type": "boolean",
             "description": "True if the server has a setup code and no owner exists yet."
+          }
+        }
+      },
+      "SpendingPlan": {
+        "type": "object",
+        "description": "The spending plan: one number for day-to-day spending (RFC 0002).",
+        "required": [
+          "spent_minor",
+          "no_category_minor"
+        ],
+        "properties": {
+          "left_minor": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Plan minus spent. Negative means more than planned. `null` if no plan."
+          },
+          "no_category_minor": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The part of `spent_minor` with no category."
+          },
+          "plan_minor": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The monthly plan. `null` if no plan."
+          },
+          "spent_minor": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Spent: flexible categories, plus money out with no category that is\nnot a recurring charge."
           }
         }
       },

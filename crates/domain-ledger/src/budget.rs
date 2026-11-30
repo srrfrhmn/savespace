@@ -9,6 +9,10 @@
 //! - The calm state uses cash in checking and savings, the recurring bills
 //!   expected before the month ends, and what is left of the flexible plan.
 //!   The math is in `savespace_core::budget`.
+//! - The simple style (RFC 0002) has one spending plan. It counts flexible
+//!   categories and money out with no category (not in a recurring series).
+//!   In the simple style, the calm state and insights use it instead of the
+//!   flexible category plans.
 
 use std::collections::HashMap;
 
@@ -73,6 +77,23 @@ pub struct Calm {
     pub until: jiff::civil::Date,
 }
 
+/// The budget styles (RFC 0002).
+pub const STYLES: &[&str] = &["categories", "simple"];
+
+/// The one number (RFC 0002): the spending plan for a month.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Spending {
+    /// The monthly spending plan. `None` if no plan.
+    pub plan: Option<i64>,
+    /// Spent: flexible categories (refunds lower it) plus money out with no
+    /// category that is not in a recurring series.
+    pub spent: i64,
+    /// The part of `spent` with no category.
+    pub no_category: i64,
+    /// plan - spent. `None` if no plan.
+    pub left: Option<i64>,
+}
+
 /// The budget for one month.
 #[derive(Debug, Clone, Serialize)]
 pub struct MonthBudget {
@@ -80,6 +101,10 @@ pub struct MonthBudget {
     pub month: jiff::civil::Date,
     /// The household currency.
     pub currency: String,
+    /// The budget style: `categories` or `simple`.
+    pub style: String,
+    /// The spending plan (the one number), in every style.
+    pub spending: Spending,
     /// Fixed, flexible, and non-monthly categories.
     pub categories: Vec<CategoryBudget>,
     /// Fixed bucket.
@@ -137,6 +162,7 @@ type CategoryRow = (Uuid, String, Option<jiff_sqlx::Date>);
 type SpendRow = (jiff_sqlx::Date, Option<Uuid>, i64);
 type PlanRow = (Uuid, jiff_sqlx::Date, Option<i64>);
 type SeriesRow = (String, i64, jiff_sqlx::Date);
+type SpendingRow = (jiff_sqlx::Date, Option<i64>);
 
 /// Today in the household owner's time zone.
 async fn today(conn: &mut sqlx::PgConnection) -> Result<jiff::civil::Date> {
@@ -337,8 +363,25 @@ impl LedgerService {
             out.push(item);
         }
 
+        let style: String =
+            sqlx::query_scalar("SELECT budget_style FROM app.households WHERE id = $1")
+                .bind(household_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        let spending = spending(&mut tx, currency, month_day, next_month, flex.spent).await?;
+        // What is left of the flexible plan, not below zero: the spending
+        // plan in the simple style, else the flexible category plans.
+        let flex_left = if style == "simple" {
+            spending.left.unwrap_or(0).max(0)
+        } else {
+            out.iter()
+                .filter(|c| c.kind == "flex")
+                .filter_map(|c| c.left)
+                .map(|l| l.max(0))
+                .sum()
+        };
         let calm = if month_day == today.month_start() {
-            self::calm(&mut tx, currency, today, next_month, &out).await?
+            self::calm(&mut tx, currency, today, next_month, flex_left).await?
         } else {
             None
         };
@@ -346,6 +389,8 @@ impl LedgerService {
         Ok(MonthBudget {
             month: date_of(month_day),
             currency: currency.code().to_owned(),
+            style,
+            spending,
             categories: out,
             fixed,
             flex,
@@ -421,6 +466,129 @@ impl LedgerService {
         tx.commit().await?;
         Ok(())
     }
+
+    /// Sets the spending plan (the one number) from `month` on. `None` ends
+    /// it from that month.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn set_spending_plan(
+        &self,
+        household_id: Uuid,
+        month: jiff::civil::Date,
+        plan: Option<i64>,
+    ) -> Result<()> {
+        let mut tx = platform_db::tenant_tx(&self.pool, household_id).await?;
+        let currency = Self::currency(&mut tx).await?;
+        sqlx::query(
+            "INSERT INTO app.spending_plans (household_id, month, plan_minor, currency) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (household_id, month) DO UPDATE SET plan_minor = EXCLUDED.plan_minor, \
+               currency = EXCLUDED.currency, updated_at = now()",
+        )
+        .bind(household_id)
+        .bind(jiff_sqlx::Date::from(date_of(day_of(month).month_start())))
+        .bind(plan)
+        .bind(currency.code())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Sets the budget style, one of [`STYLES`]. Writes an audit row when it
+    /// changes.
+    ///
+    /// # Errors
+    ///
+    /// [`LedgerError::Invalid`] for an unknown style, or a database error.
+    pub async fn set_style(&self, household_id: Uuid, style: &str) -> Result<()> {
+        if !STYLES.contains(&style) {
+            return Err(invalid(
+                "style_invalid",
+                "Use categories or simple.",
+                "style",
+            ));
+        }
+        let mut tx = platform_db::tenant_tx(&self.pool, household_id).await?;
+        let changed = sqlx::query(
+            "UPDATE app.households SET budget_style = $2 \
+             WHERE id = $1 AND budget_style <> $2",
+        )
+        .bind(household_id)
+        .bind(style)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if changed > 0 {
+            sqlx::query(
+                "INSERT INTO app.audit_log (household_id, action, detail) \
+                 VALUES ($1, 'budget.style_changed', jsonb_build_object('style', $2::text))",
+            )
+            .bind(household_id)
+            .bind(style)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+/// The spending plan for the month that starts on `month` (RFC 0002).
+/// `flex_spent` is the flexible bucket's spending; this adds money out with
+/// no category that is not in a recurring series (those are bills).
+async fn spending(
+    conn: &mut sqlx::PgConnection,
+    currency: Currency,
+    month: Day,
+    next_month: Day,
+    flex_spent: i64,
+) -> Result<Spending> {
+    let rows: Vec<SpendingRow> = sqlx::query_as(
+        "SELECT month, plan_minor FROM app.spending_plans \
+         WHERE month < $1 AND currency = $2 ORDER BY month",
+    )
+    .bind(jiff_sqlx::Date::from(date_of(next_month)))
+    .bind(currency.code())
+    .fetch_all(&mut *conn)
+    .await?;
+    let rows: Vec<(Day, Option<i64>)> = rows
+        .into_iter()
+        .map(|(m, p)| (day_of(m.to_jiff()), p))
+        .collect();
+    let plan = plan_for(&rows, month);
+    // Money out with no category. Only money out: money in with no category
+    // can be a paycheck or a transfer. A split counts in its parts, which
+    // always have a category.
+    let no_category: i64 = sqlx::query_scalar(
+        "SELECT coalesce(sum(-t.amount_minor), 0)::bigint FROM app.transactions t \
+         LEFT JOIN app.user_overrides o ON o.transaction_id = t.id \
+         WHERE NOT coalesce(o.hidden, false) AND t.currency = $3 \
+           AND t.date >= $1 AND t.date < $2 AND t.amount_minor < 0 \
+           AND coalesce(o.category_id, t.category_id) IS NULL \
+           AND t.recurring_series_id IS NULL \
+           AND NOT EXISTS (SELECT 1 FROM app.transaction_splits s \
+                           WHERE s.transaction_id = t.id)",
+    )
+    .bind(jiff_sqlx::Date::from(date_of(month)))
+    .bind(jiff_sqlx::Date::from(date_of(next_month)))
+    .bind(currency.code())
+    .fetch_one(&mut *conn)
+    .await?;
+    let spent = flex_spent.saturating_add(no_category);
+    let m = |minor| Money::from_minor(minor, currency);
+    let left = plan
+        .map(|p| budget::left(m(p), m(0), m(spent)).map(Money::minor))
+        .transpose()
+        .map_err(money_error)?;
+    Ok(Spending {
+        plan,
+        spent,
+        no_category,
+        left,
+    })
 }
 
 /// The calm state for today: cash, bills until the month ends, flex left.
@@ -429,7 +597,7 @@ async fn calm(
     currency: Currency,
     today: Day,
     next_month: Day,
-    categories: &[CategoryBudget],
+    flex_left: i64,
 ) -> Result<Option<Calm>> {
     // Cash: the lower of available and current for each account (least()
     // skips NULL). Many banks put overdraft protection into "available", and
@@ -469,12 +637,6 @@ async fn calm(
             guard += 1;
         }
     }
-    let flex_left: i64 = categories
-        .iter()
-        .filter(|c| c.kind == "flex")
-        .filter_map(|c| c.left)
-        .map(|l| l.max(0))
-        .sum();
     let m = |minor| Money::from_minor(minor, currency);
     let state = budget::calm_state(m(cash), m(bills), m(flex_left)).map_err(money_error)?;
     Ok(Some(Calm {

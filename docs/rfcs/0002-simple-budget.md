@@ -2,7 +2,7 @@
 
 | Field | Value |
 | --- | --- |
-| Status | In review |
+| Status | Accepted |
 | Author | srrfrhmn (with Claude Code) |
 | Reviewers | Owner |
 | Date | 2026-11-30 |
@@ -44,7 +44,7 @@ Category plans stay stored in `app.budgets`. Switching back to `categories` show
 
 - `GET /v1/budgets/{month}` adds:
   - `style`: `categories` or `simple`.
-  - `spending`: `{ plan_minor, spent_minor, left_minor }` for the month (plan and left are `null` without a plan). It is always there, so the page can show "Last month: $X" before the person picks a number.
+  - `spending`: `{ plan_minor, spent_minor, no_category_minor, left_minor }` for the month (plan and left are `null` without a plan). It is always there, so the page can show "Last month: $X" before the person picks a number.
 - `PUT /v1/budgets/{month}/spending` with `{ "plan_minor": 250000 }` sets the spending plan from that month on. `null` ends it.
 - `PUT /v1/budget_style` with `{ "style": "simple" }` changes the style. It writes an `app.audit_log` row.
 

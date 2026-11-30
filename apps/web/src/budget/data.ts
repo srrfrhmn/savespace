@@ -51,3 +51,19 @@ export async function setPlan(month: string, categoryId: string, change: PlanCha
 export async function setCalmMode(calm: boolean) {
   return ok(await api.PATCH("/me", { body: { calm_mode: calm } }));
 }
+
+export type BudgetStyle = "categories" | "simple";
+
+/** The one number (RFC 0002): the spending plan from `month` on. `null` ends it. */
+export async function setSpendingPlan(month: string, planMinor: number | null) {
+  ok(
+    await api.PUT("/budgets/{month}/spending", {
+      params: { path: { month } },
+      body: { plan_minor: planMinor },
+    }),
+  );
+}
+
+export async function setBudgetStyle(style: BudgetStyle) {
+  ok(await api.PUT("/budget_style", { body: { style } }));
+}

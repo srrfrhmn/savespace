@@ -177,6 +177,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/budget_style": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Sets the budget style. */
+        put: operations["set_style"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/budgets/{month}": {
         parameters: {
             query?: never;
@@ -204,6 +221,23 @@ export interface paths {
         get?: never;
         /** Sets a category's plan from a month on. */
         put: operations["set_plan"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/budgets/{month}/spending": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Sets the spending plan (the one number) from a month on. */
+        put: operations["set_spending_plan"];
         post?: never;
         delete?: never;
         options?: never;
@@ -1124,6 +1158,13 @@ export interface components {
             month: string;
             /** @description The non-monthly bucket, year to date. */
             non_monthly: components["schemas"]["BucketTotals"];
+            /** @description The spending plan for this month, in every style. */
+            spending: components["schemas"]["SpendingPlan"];
+            /**
+             * @description The budget style: `categories` (a plan per category) or `simple` (one
+             *     spending plan).
+             */
+            style: string;
             /**
              * Format: int64
              * @description Spent this month without a category.
@@ -1379,6 +1420,20 @@ export interface components {
             /** @description `correct`, `wrong`, or null to clear the review. */
             verdict?: string | null;
         };
+        /** @description A spending plan change. */
+        SetSpendingPlanRequest: {
+            /**
+             * Format: int64
+             * @description The monthly plan in minor units, from this month on. `null` ends the
+             *     plan from this month.
+             */
+            plan_minor?: number | null;
+        };
+        /** @description The budget style. */
+        SetStyleRequest: {
+            /** @description `categories` (a plan per category) or `simple` (one spending plan). */
+            style: string;
+        };
         /** @description Finish owner setup. */
         SetupFinishRequest: {
             /** @description The ID from the start response. */
@@ -1399,6 +1454,30 @@ export interface components {
         SetupStatus: {
             /** @description True if the server has a setup code and no owner exists yet. */
             setup_open: boolean;
+        };
+        /** @description The spending plan: one number for day-to-day spending (RFC 0002). */
+        SpendingPlan: {
+            /**
+             * Format: int64
+             * @description Plan minus spent. Negative means more than planned. `null` if no plan.
+             */
+            left_minor?: number | null;
+            /**
+             * Format: int64
+             * @description The part of `spent_minor` with no category.
+             */
+            no_category_minor: number;
+            /**
+             * Format: int64
+             * @description The monthly plan. `null` if no plan.
+             */
+            plan_minor?: number | null;
+            /**
+             * Format: int64
+             * @description Spent: flexible categories, plus money out with no category that is
+             *     not a recurring charge.
+             */
+            spent_minor: number;
         };
         /** @description One part of a split. */
         Split: {
@@ -1806,6 +1885,35 @@ export interface operations {
             };
         };
     };
+    set_style: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetStyleRequest"];
+            };
+        };
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     get_budget: {
         parameters: {
             query?: never;
@@ -1851,6 +1959,38 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["SetPlanRequest"];
+            };
+        };
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    set_spending_plan: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The month, `YYYY-MM`. */
+                month: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetSpendingPlanRequest"];
             };
         };
         responses: {

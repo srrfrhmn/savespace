@@ -167,6 +167,20 @@ test("budget, recurring, and home", async () => {
   await expect(page.getByText(/^Saved\. The plan for Restaurants and coffee/)).toBeVisible();
   await checkScreen("budget");
 
+  // The one number (RFC 0002).
+  await page.getByLabel("One number").check();
+  await expect(page.getByText(/^Saved\. Your budget is one number now/)).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Monthly spending plan" })).toBeVisible();
+  await page.getByRole("button", { name: "Plan" }).click();
+  const spending = page.getByRole("form", { name: "Spending plan" });
+  await spending.getByLabel("Monthly spending plan").fill("2500");
+  await spending.getByRole("button", { name: "Save plan" }).click();
+  await expect(page.getByText(/^Saved\. Your spending plan applies from/)).toBeVisible();
+  await expect(page.getByText(/ of \$2,500\./)).toBeVisible();
+  await checkScreen("budget (one number)");
+  await page.getByLabel("By category").check();
+  await expect(page.getByRole("heading", { name: "Flexible" })).toBeVisible();
+
   await page.goto("/recurring");
   await expect(page.getByRole("heading", { name: "Recurring", exact: true })).toBeVisible();
   await checkScreen("recurring");

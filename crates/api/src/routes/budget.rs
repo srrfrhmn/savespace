@@ -18,6 +18,8 @@ pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(get_budget))
         .routes(routes!(set_plan))
+        .routes(routes!(set_spending_plan))
+        .routes(routes!(set_style))
         .routes(routes!(list_recurring))
 }
 
@@ -107,6 +109,20 @@ pub struct CalmState {
     pub until: jiff::civil::Date,
 }
 
+/// The spending plan: one number for day-to-day spending (RFC 0002).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SpendingPlan {
+    /// The monthly plan. `null` if no plan.
+    pub plan_minor: Option<i64>,
+    /// Spent: flexible categories, plus money out with no category that is
+    /// not a recurring charge.
+    pub spent_minor: i64,
+    /// The part of `spent_minor` with no category.
+    pub no_category_minor: i64,
+    /// Plan minus spent. Negative means more than planned. `null` if no plan.
+    pub left_minor: Option<i64>,
+}
+
 /// The budget for one month.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct MonthBudget {
@@ -114,6 +130,11 @@ pub struct MonthBudget {
     pub month: String,
     /// ISO 4217 code.
     pub currency: String,
+    /// The budget style: `categories` (a plan per category) or `simple` (one
+    /// spending plan).
+    pub style: String,
+    /// The spending plan for this month, in every style.
+    pub spending: SpendingPlan,
     /// Fixed, flexible, and non-monthly categories, in display order.
     pub categories: Vec<CategoryBudget>,
     /// The fixed bucket.
@@ -147,6 +168,13 @@ async fn get_budget(
     Ok(Json(MonthBudget {
         month: format!("{:04}-{:02}", b.month.year(), b.month.month()),
         currency: b.currency,
+        style: b.style,
+        spending: SpendingPlan {
+            plan_minor: b.spending.plan,
+            spent_minor: b.spending.spent,
+            no_category_minor: b.spending.no_category,
+            left_minor: b.spending.left,
+        },
         categories: b
             .categories
             .into_iter()
@@ -213,14 +241,7 @@ async fn set_plan(
 ) -> Result<StatusCode, ApiError> {
     let month = month(&value)?;
     let category = ids::decode(ids::CATEGORY, &id).ok_or_else(ApiError::not_found)?;
-    if let Some(Some(plan)) = body.plan_minor
-        && !(0..=MAX_PLAN).contains(&plan)
-    {
-        return Err(
-            ApiError::invalid("plan_invalid", "Use an amount from 0 to 10 billion.")
-                .param("plan_minor"),
-        );
-    }
+    check_plan(body.plan_minor.flatten())?;
     state
         .ledger
         .set_plan(
@@ -232,6 +253,71 @@ async fn set_plan(
                 rollover: body.rollover,
             },
         )
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn check_plan(plan: Option<i64>) -> Result<(), ApiError> {
+    if let Some(plan) = plan
+        && !(0..=MAX_PLAN).contains(&plan)
+    {
+        return Err(
+            ApiError::invalid("plan_invalid", "Use an amount from 0 to 10 billion.")
+                .param("plan_minor"),
+        );
+    }
+    Ok(())
+}
+
+/// A spending plan change.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetSpendingPlanRequest {
+    /// The monthly plan in minor units, from this month on. `null` ends the
+    /// plan from this month.
+    pub plan_minor: Option<i64>,
+}
+
+/// Sets the spending plan (the one number) from a month on.
+#[utoipa::path(put, path = "/budgets/{month}/spending", tag = "budget",
+    params(("month" = String, Path, description = "The month, `YYYY-MM`.")),
+    request_body = SetSpendingPlanRequest,
+    responses((status = 204), (status = "4XX", body = ErrorBody)))]
+async fn set_spending_plan(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(value): Path<String>,
+    Json(body): Json<SetSpendingPlanRequest>,
+) -> Result<StatusCode, ApiError> {
+    let month = month(&value)?;
+    check_plan(body.plan_minor)?;
+    state
+        .ledger
+        .set_spending_plan(auth.session.household_id, month, body.plan_minor)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The budget style.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetStyleRequest {
+    /// `categories` (a plan per category) or `simple` (one spending plan).
+    pub style: String,
+}
+
+/// Sets the budget style.
+#[utoipa::path(put, path = "/budget_style", tag = "budget",
+    request_body = SetStyleRequest,
+    responses((status = 204), (status = "4XX", body = ErrorBody)))]
+async fn set_style(
+    State(state): State<AppState>,
+    auth: Auth,
+    Json(body): Json<SetStyleRequest>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .ledger
+        .set_style(auth.session.household_id, &body.style)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

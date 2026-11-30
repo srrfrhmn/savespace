@@ -358,3 +358,157 @@ async fn calm_state_for_the_current_month(admin: PgPool) {
     assert_eq!(with_available(341_973, Some(300_000)).await, 300_000);
     assert_eq!(with_available(341_973, None).await, 341_973);
 }
+
+/// RFC 0002: one spending plan. It counts flexible categories and money out
+/// with no category, but not bills, yearly costs, money in, recurring
+/// charges, or hidden transactions.
+#[sqlx::test(migrator = "platform_db::MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn simple_style_counts_one_spending_plan(admin: PgPool) {
+    let svc = LedgerService::new(runtime_pool(&admin).await);
+    let h = household(&admin).await;
+    let (march, april, may) = (date(2026, 3, 1), date(2026, 4, 1), date(2026, 5, 1));
+    let on = date(2026, 3, 10);
+
+    txn(&admin, h, on, -3000, Some("groceries")).await;
+    txn(&admin, h, on, 500, Some("groceries")).await; // a refund
+    txn(&admin, h, on, -180_000, Some("housing")).await; // fixed: not counted
+    txn(&admin, h, on, -50_000, Some("travel")).await; // yearly: not counted
+    txn(&admin, h, on, -2000, None).await; // no category: counted
+    txn(&admin, h, on, 100_000, None).await; // money in: not counted
+    let hidden = txn(&admin, h, on, -700, None).await;
+    let recategorized = txn(&admin, h, on, -1000, None).await;
+    let recurring = txn(&admin, h, on, -9000, None).await;
+    sqlx::query(
+        "INSERT INTO app.user_overrides (transaction_id, household_id, hidden, category_id) \
+         VALUES ($1, $3, true, NULL), \
+                ($2, $3, false, (SELECT id FROM app.categories \
+                                 WHERE household_id = $3 AND key = 'dining'))",
+    )
+    .bind(hidden)
+    .bind(recategorized)
+    .bind(h.household)
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "WITH m AS (INSERT INTO app.merchants (household_id, key, name) \
+                    VALUES ($1, 'gym', 'Gym') RETURNING id), \
+         s AS (INSERT INTO app.recurring_series (household_id, merchant_id, direction, \
+                 currency, cadence, amount_minor, spread_minor, last_date, next_date, \
+                 occurrences, confidence_bp, active) \
+               SELECT $1, id, 'out', 'USD', 'monthly', -9000, 0, '2026-03-10', '2026-04-10', \
+                 3, 9500, true FROM m RETURNING id) \
+         UPDATE app.transactions SET recurring_series_id = (SELECT id FROM s) WHERE id = $2",
+    )
+    .bind(h.household)
+    .bind(recurring)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    // No plan yet: the spending is there, so the page can show it.
+    let b = svc.budget_month(h.household, march).await.unwrap();
+    assert_eq!(b.style, "categories");
+    assert_eq!(
+        (b.spending.plan, b.spending.spent, b.spending.left),
+        (None, 2500 + 1000 + 2000, None)
+    );
+    assert_eq!(b.spending.no_category, 2000);
+
+    // A plan applies from its month until a later month changes it.
+    svc.set_spending_plan(h.household, date(2026, 3, 15), Some(10_000))
+        .await
+        .unwrap();
+    svc.set_spending_plan(h.household, may, None).await.unwrap();
+    let b = svc.budget_month(h.household, march).await.unwrap();
+    assert_eq!(
+        (b.spending.plan, b.spending.left),
+        (Some(10_000), Some(4500))
+    );
+    let b = svc.budget_month(h.household, april).await.unwrap();
+    assert_eq!(
+        (b.spending.plan, b.spending.spent, b.spending.left),
+        (Some(10_000), 0, Some(10_000))
+    );
+    assert_eq!(
+        svc.budget_month(h.household, may)
+            .await
+            .unwrap()
+            .spending
+            .plan,
+        None
+    );
+
+    // The style: one audit row per change; an unknown style is refused.
+    svc.set_style(h.household, "simple").await.unwrap();
+    svc.set_style(h.household, "simple").await.unwrap();
+    assert_eq!(
+        svc.budget_month(h.household, march).await.unwrap().style,
+        "simple"
+    );
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM app.audit_log WHERE action = 'budget.style_changed'",
+    )
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    assert_eq!(audits, 1);
+    assert!(matches!(
+        svc.set_style(h.household, "envelopes").await,
+        Err(LedgerError::Invalid {
+            code: "style_invalid",
+            ..
+        })
+    ));
+
+    // Another household sees no plan.
+    let other = household(&admin).await;
+    let b = svc.budget_month(other.household, march).await.unwrap();
+    assert_eq!((b.style.as_str(), b.spending.plan), ("categories", None));
+}
+
+/// RFC 0002: in the simple style the calm state uses the spending plan left.
+#[sqlx::test(migrator = "platform_db::MIGRATOR")]
+#[ignore = "needs DATABASE_URL"]
+async fn simple_style_feeds_the_calm_state(admin: PgPool) {
+    let svc = LedgerService::new(runtime_pool(&admin).await);
+    let h = household(&admin).await; // $1,000 cash, no bills
+    let groceries = category(&admin, h, "groceries").await;
+    let today = jiff::ZonedDateTime::now()
+        .with_time_zone(jiff::tz::TimeZone::get("America/New_York").unwrap())
+        .date();
+    let this_month = today.first_of_month();
+    let calm = || {
+        let svc = svc.clone();
+        async move {
+            svc.budget_month(h.household, this_month)
+                .await
+                .unwrap()
+                .calm
+                .unwrap()
+        }
+    };
+    svc.set_plan(h.household, groceries, this_month, plan(30_000))
+        .await
+        .unwrap();
+    svc.set_spending_plan(h.household, this_month, Some(150_000))
+        .await
+        .unwrap();
+
+    // Categories style: the category plan counts.
+    let c = calm().await;
+    assert_eq!((c.state, c.flex_left), ("covered", 30_000));
+
+    // Simple style: the spending plan counts, and $1,500 is more than the cash.
+    svc.set_style(h.household, "simple").await.unwrap();
+    let c = calm().await;
+    assert_eq!((c.state, c.flex_left), ("tight", 150_000));
+
+    // Simple style without a plan: cash and bills only.
+    svc.set_spending_plan(h.household, this_month, None)
+        .await
+        .unwrap();
+    let c = calm().await;
+    assert_eq!((c.state, c.flex_left), ("covered", 0));
+}

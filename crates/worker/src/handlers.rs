@@ -201,27 +201,33 @@ async fn detect_recurring(ctx: Arc<Ctx>, job: Job) -> anyhow::Result<()> {
 
 /// `insights.household`: runs the insight pipeline (design doc §7.2). The
 /// flexible plan numbers come from the budget, so insights match the Budget
-/// page.
+/// page: the spending plan in the simple style (RFC 0002), else the flexible
+/// category plans.
 async fn generate_insights(ctx: Arc<Ctx>, job: Job) -> anyhow::Result<()> {
     let household_id = household_of(&job)?;
     let month = ctx.insights.local_month(household_id).await?;
     let budget = ctx.ledger.budget_month(household_id, month).await?;
-    let planned: Vec<_> = budget
-        .categories
-        .iter()
-        .filter(|c| c.kind == "flex" && c.plan.is_some())
-        .collect();
-    let input = MonthInput {
-        plan: planned
+    let input = if budget.style == "simple" {
+        budget
+            .spending
+            .plan
+            .zip(budget.spending.left)
+            .map(|(plan, left)| MonthInput { plan, left })
+    } else {
+        let planned: Vec<_> = budget
+            .categories
             .iter()
-            .map(|c| c.plan.unwrap_or(0) + c.carried)
-            .sum(),
-        left: budget.flex.left,
+            .filter(|c| c.kind == "flex" && c.plan.is_some())
+            .collect();
+        (!planned.is_empty()).then(|| MonthInput {
+            plan: planned
+                .iter()
+                .map(|c| c.plan.unwrap_or(0) + c.carried)
+                .sum(),
+            left: budget.flex.left,
+        })
     };
-    let outcome = ctx
-        .insights
-        .generate(household_id, (!planned.is_empty()).then_some(input))
-        .await?;
+    let outcome = ctx.insights.generate(household_id, input).await?;
     tracing::info!(
         created = outcome.created,
         refreshed = outcome.refreshed,
