@@ -96,6 +96,17 @@ impl Period {
     }
 }
 
+/// The bill window looks at least this many days ahead, also past the end of
+/// the month.
+pub const BILL_WINDOW_MIN_DAYS: i32 = 7;
+
+/// The last day of the bill window: the end of the month, or
+/// [`BILL_WINDOW_MIN_DAYS`] after `today` if that is later. Then a bill due
+/// early next month still counts on the last days of this month (RFC 0001).
+pub fn bills_until(today: Day, month_end: Day) -> Day {
+    month_end.max(today.plus_days(BILL_WINDOW_MIN_DAYS))
+}
+
 /// The calm-mode state (§6.1): a word instead of a balance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CalmState {
@@ -118,8 +129,8 @@ impl CalmState {
     }
 }
 
-/// The calm state from cash on hand, the bills expected before the month
-/// ends, and what is left of the flexible plan.
+/// The calm state from cash on hand, the bills expected in the bill window
+/// ([`bills_until`]), and what is left of the flexible plan.
 ///
 /// - `NeedsAttention`: cash < bills.
 /// - `Tight`: cash < bills + flexible left.
@@ -195,6 +206,16 @@ mod tests {
             assert_eq!(Period::parse(p.as_str()), Some(p));
         }
         assert_eq!(Period::parse("year"), None);
+    }
+
+    #[test]
+    fn the_bill_window_reaches_past_the_month_end() {
+        let d = |m, day| Day::from_ymd(2026, m, day).unwrap();
+        let end = d(11, 30);
+        assert_eq!(bills_until(d(11, 1), end), end);
+        assert_eq!(bills_until(d(11, 23), end), end);
+        assert_eq!(bills_until(d(11, 24), end), d(12, 1));
+        assert_eq!(bills_until(d(11, 30), end), d(12, 7));
     }
 
     #[test]

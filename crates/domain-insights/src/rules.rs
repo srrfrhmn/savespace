@@ -593,8 +593,10 @@ impl InsightRule for RecurringUpcoming {
     }
 }
 
-/// `balance.may_not_cover` (concern): cash may not cover a bill before the
-/// month ends. States the fact and the date. No alarm words (§7.6).
+/// `balance.may_not_cover` (concern): cash may not cover a bill in the bill
+/// window: to the end of the month, and at least the next 7 days (RFC 0001).
+/// States the fact and the date. No alarm words (§7.6). The scope is the
+/// month of the bill, so the insight keeps its scope when the month changes.
 struct MayNotCover;
 
 impl InsightRule for MayNotCover {
@@ -602,7 +604,7 @@ impl InsightRule for MayNotCover {
         "balance.may_not_cover"
     }
     fn version(&self) -> u16 {
-        1
+        2
     }
     fn kind(&self) -> Kind {
         Kind::Concern
@@ -619,7 +621,7 @@ impl InsightRule for MayNotCover {
             if total > b.cash {
                 let amount = money(bill.amount, f.currency);
                 let date = short_date(bill.date);
-                let (y, m, _) = f.today.ymd();
+                let (y, m, _) = bill.date.ymd();
                 return vec![Candidate {
                     rule_id: self.id(),
                     rule_version: self.version(),

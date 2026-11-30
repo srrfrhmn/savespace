@@ -7,7 +7,8 @@
 //! - Rollover carries what is left (or overspent) into the next month.
 //! - Hidden transactions do not count. A split counts in each part's category.
 //! - The calm state uses cash in checking and savings, the recurring bills
-//!   expected before the month ends, and what is left of the flexible plan.
+//!   expected in the bill window (to the end of the month, and at least the
+//!   next 7 days), and what is left of the flexible plan.
 //!   The math is in `savespace_core::budget`.
 //! - The simple style (RFC 0002) has one spending plan, weekly (Monday to
 //!   Sunday) or monthly. It counts flexible categories and money out with no
@@ -69,11 +70,12 @@ pub struct Calm {
     pub state: &'static str,
     /// Cash in checking and savings.
     pub cash: i64,
-    /// Expected recurring bills from today to the end of the month.
+    /// Expected recurring bills from today to `until`.
     pub bills: i64,
     /// Left of the flexible plan (categories that have a plan, not below zero).
     pub flex_left: i64,
-    /// The last day the bills cover.
+    /// The last day of the bill window: the end of the month, or 7 days
+    /// from today if that is later.
     pub until: jiff::civil::Date,
 }
 
@@ -736,7 +738,7 @@ async fn spending(
     })
 }
 
-/// The calm state for today: cash, bills until the month ends, flex left.
+/// The calm state for today: cash, bills in the bill window, flex left.
 async fn calm(
     conn: &mut sqlx::PgConnection,
     currency: Currency,
@@ -758,7 +760,7 @@ async fn calm(
     let Some(cash) = cash else {
         return Ok(None);
     };
-    let until = next_month.plus_days(-1);
+    let until = budget::bills_until(today, next_month.plus_days(-1));
     let series: Vec<SeriesRow> = sqlx::query_as(
         "SELECT cadence, amount_minor, next_date FROM app.recurring_series \
          WHERE direction = 'out' AND active AND confidence_bp >= $1 AND currency = $2",

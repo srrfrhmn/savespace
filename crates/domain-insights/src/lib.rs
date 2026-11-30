@@ -235,6 +235,33 @@ mod tests {
             ]
         );
         assert_eq!(c[1].kind, Kind::Concern);
+        assert_eq!(c[1].scope, "month:2026-11");
+    }
+
+    /// RFC 0001: on the last day of a month, a bill due on the 1st still
+    /// gets the concern, scoped to the month of the bill.
+    #[test]
+    fn may_not_cover_reaches_into_next_month() {
+        let mut f = empty();
+        f.today = day(2026, 11, 30);
+        let rent = Upcoming {
+            series_id: Uuid::now_v7(),
+            merchant: "Oak Apartments".into(),
+            amount: 180_000,
+            date: day(2026, 12, 1),
+        };
+        f.upcoming = vec![rent.clone()];
+        f.balance = Some(BalanceFacts {
+            cash: 100_000,
+            bills: vec![rent],
+        });
+        let c = run(&f);
+        let concern = c.iter().find(|c| c.kind == Kind::Concern).unwrap();
+        assert_eq!(
+            concern.text,
+            "Your cash may not cover Oak Apartments ($1,800) on Dec 1. You can review your upcoming bills."
+        );
+        assert_eq!(concern.scope, "month:2026-12");
     }
 
     /// Realistic merchant names, including a long one.

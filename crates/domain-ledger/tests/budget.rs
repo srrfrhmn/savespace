@@ -330,7 +330,12 @@ async fn calm_state_for_the_current_month(admin: PgPool) {
         (calm.state, calm.cash, calm.bills, calm.flex_left),
         ("covered", 100_000, 50_000, 40_000)
     );
-    assert_eq!(calm.until, this_month.last_of_month());
+    assert_eq!(
+        calm.until,
+        this_month
+            .last_of_month()
+            .max(today.checked_add(jiff::ToSpan::days(7)).unwrap())
+    );
     assert_eq!(state(80_000).await.state, "tight");
     assert_eq!(state(40_000).await.state, "needs_attention");
 
