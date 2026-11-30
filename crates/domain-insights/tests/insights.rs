@@ -81,6 +81,8 @@ fn today() -> jiff::civil::Date {
 }
 
 /// A monthly rent series due in 2 days, with its last charge posted today.
+/// The due date stays in the current month (the last day at the latest),
+/// because `balance.may_not_cover` counts only the bills of this month.
 async fn rent(admin: &PgPool, h: Home, amount: i64) -> Uuid {
     let merchant: Uuid = sqlx::query_scalar(
         "INSERT INTO app.merchants (household_id, key, name, from_provider) \
@@ -90,7 +92,11 @@ async fn rent(admin: &PgPool, h: Home, amount: i64) -> Uuid {
     .fetch_one(admin)
     .await
     .unwrap();
-    let next = today().checked_add(2.days()).unwrap();
+    let today = today();
+    let next = today
+        .checked_add(2.days())
+        .unwrap()
+        .min(today.last_of_month());
     let series: Uuid = sqlx::query_scalar(
         "INSERT INTO app.recurring_series (household_id, merchant_id, direction, currency, \
            cadence, amount_minor, spread_minor, last_date, next_date, occurrences, \
