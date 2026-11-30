@@ -9,14 +9,14 @@
 //! - The calm state uses cash in checking and savings, the recurring bills
 //!   expected before the month ends, and what is left of the flexible plan.
 //!   The math is in `savespace_core::budget`.
-//! - The simple style (RFC 0002) has one spending plan. It counts flexible
-//!   categories and money out with no category (not in a recurring series).
-//!   In the simple style, the calm state and insights use it instead of the
-//!   flexible category plans.
+//! - The simple style (RFC 0002) has one spending plan, weekly (Monday to
+//!   Sunday) or monthly. It counts flexible categories and money out with no
+//!   category (not in a recurring series). In the simple style, the calm
+//!   state and insights use it instead of the flexible category plans.
 
 use std::collections::HashMap;
 
-use savespace_core::budget;
+use savespace_core::budget::{self, Period};
 use savespace_core::recurring::{Cadence, EXPECTED_CONFIDENCE};
 use savespace_core::{Currency, Day, Money};
 use serde::Serialize;
@@ -80,10 +80,16 @@ pub struct Calm {
 /// The budget styles (RFC 0002).
 pub const STYLES: &[&str] = &["categories", "simple"];
 
-/// The one number (RFC 0002): the spending plan for a month.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-pub struct Spending {
-    /// The monthly spending plan. `None` if no plan.
+/// The one number (RFC 0002) for one period.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SpendingPeriod {
+    /// `week` or `month`.
+    pub period: &'static str,
+    /// The first day of the period.
+    pub start: jiff::civil::Date,
+    /// The last day of the period.
+    pub end: jiff::civil::Date,
+    /// The spending plan for this period. `None` if no plan.
     pub plan: Option<i64>,
     /// Spent: flexible categories (refunds lower it) plus money out with no
     /// category that is not in a recurring series.
@@ -92,6 +98,22 @@ pub struct Spending {
     pub no_category: i64,
     /// plan - spent. `None` if no plan.
     pub left: Option<i64>,
+    /// Days left with today, if today is in the period.
+    pub days_left: Option<i32>,
+    /// Spent in the period before, for a first plan.
+    pub previous_spent: i64,
+    /// Spent per flexible category, largest first. Categories with nothing
+    /// spent are left out.
+    pub by_category: Vec<(Uuid, i64)>,
+}
+
+/// A change to the budget settings. A field that is `None` does not change.
+#[derive(Debug, Clone, Default)]
+pub struct BudgetSettings {
+    /// One of [`STYLES`].
+    pub style: Option<String>,
+    /// `week` or `month`.
+    pub period: Option<String>,
 }
 
 /// The budget for one month.
@@ -103,8 +125,8 @@ pub struct MonthBudget {
     pub currency: String,
     /// The budget style: `categories` or `simple`.
     pub style: String,
-    /// The spending plan (the one number), in every style.
-    pub spending: Spending,
+    /// The period of the spending plan: `week` or `month`.
+    pub period: &'static str,
     /// Fixed, flexible, and non-monthly categories.
     pub categories: Vec<CategoryBudget>,
     /// Fixed bucket.
@@ -163,6 +185,17 @@ type SpendRow = (jiff_sqlx::Date, Option<Uuid>, i64);
 type PlanRow = (Uuid, jiff_sqlx::Date, Option<i64>);
 type SeriesRow = (String, i64, jiff_sqlx::Date);
 type SpendingRow = (jiff_sqlx::Date, Option<i64>);
+
+/// The budget style and the period of the spending plan.
+async fn settings(conn: &mut sqlx::PgConnection) -> Result<(String, Period)> {
+    let (style, period): (String, String) = sqlx::query_as(
+        "SELECT budget_style, budget_period FROM app.households \
+         WHERE id = app.current_household_id()",
+    )
+    .fetch_one(conn)
+    .await?;
+    Ok((style, Period::parse(&period).unwrap_or(Period::Month)))
+}
 
 /// Today in the household owner's time zone.
 async fn today(conn: &mut sqlx::PgConnection) -> Result<jiff::civil::Date> {
@@ -363,24 +396,24 @@ impl LedgerService {
             out.push(item);
         }
 
-        let style: String =
-            sqlx::query_scalar("SELECT budget_style FROM app.households WHERE id = $1")
-                .bind(household_id)
-                .fetch_one(&mut *tx)
-                .await?;
-        let spending = spending(&mut tx, currency, month_day, next_month, flex.spent).await?;
-        // What is left of the flexible plan, not below zero: the spending
-        // plan in the simple style, else the flexible category plans.
-        let flex_left = if style == "simple" {
-            spending.left.unwrap_or(0).max(0)
-        } else {
-            out.iter()
-                .filter(|c| c.kind == "flex")
-                .filter_map(|c| c.left)
-                .map(|l| l.max(0))
-                .sum()
-        };
+        let (style, period) = settings(&mut tx).await?;
         let calm = if month_day == today.month_start() {
+            // What is left of the flexible plan, not below zero: the
+            // spending plan of the current period in the simple style, else
+            // the flexible category plans.
+            let flex_left = if style == "simple" {
+                spending(&mut tx, currency, period, today, today)
+                    .await?
+                    .left
+                    .unwrap_or(0)
+                    .max(0)
+            } else {
+                out.iter()
+                    .filter(|c| c.kind == "flex")
+                    .filter_map(|c| c.left)
+                    .map(|l| l.max(0))
+                    .sum()
+            };
             self::calm(&mut tx, currency, today, next_month, flex_left).await?
         } else {
             None
@@ -390,7 +423,7 @@ impl LedgerService {
             month: date_of(month_day),
             currency: currency.code().to_owned(),
             style,
-            spending,
+            period: period.as_str(),
             categories: out,
             fixed,
             flex,
@@ -467,8 +500,29 @@ impl LedgerService {
         Ok(())
     }
 
-    /// Sets the spending plan (the one number) from `month` on. `None` ends
-    /// it from that month.
+    /// The spending plan for the period that contains `date` (today if
+    /// `None`), in the household's period.
+    ///
+    /// # Errors
+    ///
+    /// A database error, or an amount out of range.
+    pub async fn spending_period(
+        &self,
+        household_id: Uuid,
+        date: Option<jiff::civil::Date>,
+    ) -> Result<SpendingPeriod> {
+        let mut tx = platform_db::tenant_tx(&self.pool, household_id).await?;
+        let currency = Self::currency(&mut tx).await?;
+        let today = day_of(today(&mut tx).await?);
+        let (_, period) = settings(&mut tx).await?;
+        let day = date.map_or(today, day_of);
+        let out = spending(&mut tx, currency, period, day, today).await?;
+        tx.commit().await?;
+        Ok(out)
+    }
+
+    /// Sets the spending plan (the one number) from the period that contains
+    /// `from` on, in the household's period. `None` ends it from that period.
     ///
     /// # Errors
     ///
@@ -476,19 +530,22 @@ impl LedgerService {
     pub async fn set_spending_plan(
         &self,
         household_id: Uuid,
-        month: jiff::civil::Date,
+        from: jiff::civil::Date,
         plan: Option<i64>,
     ) -> Result<()> {
         let mut tx = platform_db::tenant_tx(&self.pool, household_id).await?;
         let currency = Self::currency(&mut tx).await?;
+        let (_, period) = settings(&mut tx).await?;
         sqlx::query(
-            "INSERT INTO app.spending_plans (household_id, month, plan_minor, currency) \
-             VALUES ($1, $2, $3, $4) \
-             ON CONFLICT (household_id, month) DO UPDATE SET plan_minor = EXCLUDED.plan_minor, \
-               currency = EXCLUDED.currency, updated_at = now()",
+            "INSERT INTO app.spending_plans (household_id, period, starts_on, plan_minor, \
+               currency) VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (household_id, period, starts_on) DO UPDATE SET \
+               plan_minor = EXCLUDED.plan_minor, currency = EXCLUDED.currency, \
+               updated_at = now()",
         )
         .bind(household_id)
-        .bind(jiff_sqlx::Date::from(date_of(day_of(month).month_start())))
+        .bind(period.as_str())
+        .bind(jiff_sqlx::Date::from(date_of(period.start(day_of(from)))))
         .bind(plan)
         .bind(currency.code())
         .execute(&mut *tx)
@@ -497,60 +554,156 @@ impl LedgerService {
         Ok(())
     }
 
-    /// Sets the budget style, one of [`STYLES`]. Writes an audit row when it
-    /// changes.
+    /// Changes the budget style and the period. Writes an audit row for each
+    /// value that changes.
     ///
     /// # Errors
     ///
-    /// [`LedgerError::Invalid`] for an unknown style, or a database error.
-    pub async fn set_style(&self, household_id: Uuid, style: &str) -> Result<()> {
-        if !STYLES.contains(&style) {
+    /// [`LedgerError::Invalid`] for an unknown style or period, or a database
+    /// error.
+    pub async fn set_settings(&self, household_id: Uuid, change: &BudgetSettings) -> Result<()> {
+        if let Some(style) = &change.style
+            && !STYLES.contains(&style.as_str())
+        {
             return Err(invalid(
                 "style_invalid",
                 "Use categories or simple.",
                 "style",
             ));
         }
+        if let Some(period) = &change.period
+            && Period::parse(period).is_none()
+        {
+            return Err(invalid("period_invalid", "Use week or month.", "period"));
+        }
         let mut tx = platform_db::tenant_tx(&self.pool, household_id).await?;
-        let changed = sqlx::query(
-            "UPDATE app.households SET budget_style = $2 \
-             WHERE id = $1 AND budget_style <> $2",
-        )
-        .bind(household_id)
-        .bind(style)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        if changed > 0 {
-            sqlx::query(
-                "INSERT INTO app.audit_log (household_id, action, detail) \
-                 VALUES ($1, 'budget.style_changed', jsonb_build_object('style', $2::text))",
-            )
-            .bind(household_id)
-            .bind(style)
-            .execute(&mut *tx)
-            .await?;
+        for (sql, action, key, value) in [
+            (
+                "UPDATE app.households SET budget_style = $2                  WHERE id = $1 AND budget_style <> $2",
+                "budget.style_changed",
+                "style",
+                &change.style,
+            ),
+            (
+                "UPDATE app.households SET budget_period = $2                  WHERE id = $1 AND budget_period <> $2",
+                "budget.period_changed",
+                "period",
+                &change.period,
+            ),
+        ] {
+            let Some(value) = value else { continue };
+            let changed = sqlx::query(sql)
+                .bind(household_id)
+                .bind(value)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            if changed > 0 {
+                sqlx::query(
+                    "INSERT INTO app.audit_log (household_id, action, detail) \
+                     VALUES ($1, $2, jsonb_build_object($3::text, $4::text))",
+                )
+                .bind(household_id)
+                .bind(action)
+                .bind(key)
+                .bind(value)
+                .execute(&mut *tx)
+                .await?;
+            }
         }
         tx.commit().await?;
         Ok(())
     }
 }
 
-/// The spending plan for the month that starts on `month` (RFC 0002).
-/// `flex_spent` is the flexible bucket's spending; this adds money out with
-/// no category that is not in a recurring series (those are bills).
+/// Spending in `[from, to)`: flexible categories (signed, so refunds lower
+/// it), and money out with no category that is not in a recurring series
+/// (those are bills). Money in with no category does not count: it can be a
+/// paycheck or a transfer. A split counts in its parts, which always have a
+/// category. Hidden transactions do not count.
+async fn spent_between(
+    conn: &mut sqlx::PgConnection,
+    currency: Currency,
+    from: Day,
+    to: Day,
+) -> Result<Spent> {
+    // One row per flexible category, and one with no category (NULL id).
+    let rows: Vec<(Option<Uuid>, i64)> = sqlx::query_as(
+        "WITH lines AS ( \
+           SELECT s.category_id, s.amount_minor, NULL::uuid AS series FROM app.transactions t \
+           JOIN app.transaction_splits s ON s.transaction_id = t.id \
+           LEFT JOIN app.user_overrides o ON o.transaction_id = t.id \
+           WHERE NOT coalesce(o.hidden, false) AND t.currency = $3 \
+             AND t.date >= $1 AND t.date < $2 \
+           UNION ALL \
+           SELECT coalesce(o.category_id, t.category_id), t.amount_minor, t.recurring_series_id \
+           FROM app.transactions t \
+           LEFT JOIN app.user_overrides o ON o.transaction_id = t.id \
+           WHERE NOT coalesce(o.hidden, false) AND t.currency = $3 \
+             AND t.date >= $1 AND t.date < $2 \
+             AND NOT EXISTS (SELECT 1 FROM app.transaction_splits s \
+                             WHERE s.transaction_id = t.id)) \
+         SELECT l.category_id, (-sum(l.amount_minor))::bigint FROM lines l \
+         LEFT JOIN app.categories c ON c.id = l.category_id \
+         WHERE c.kind = 'flex' \
+            OR (l.category_id IS NULL AND l.amount_minor < 0 AND l.series IS NULL) \
+         GROUP BY l.category_id",
+    )
+    .bind(jiff_sqlx::Date::from(date_of(from)))
+    .bind(jiff_sqlx::Date::from(date_of(to)))
+    .bind(currency.code())
+    .fetch_all(conn)
+    .await?;
+    let mut out = Spent::default();
+    for (category, sum) in rows {
+        match category {
+            Some(id) => {
+                out.flex = out.flex.saturating_add(sum);
+                if sum != 0 {
+                    out.by_category.push((id, sum));
+                }
+            }
+            None => out.no_category = sum,
+        }
+    }
+    out.by_category
+        .sort_by_key(|(id, sum)| (std::cmp::Reverse(*sum), *id));
+    Ok(out)
+}
+
+/// Spending in a date range (RFC 0002).
+#[derive(Debug, Default)]
+struct Spent {
+    /// Flexible categories, signed (refunds lower it).
+    flex: i64,
+    /// Money out with no category, not in a recurring series.
+    no_category: i64,
+    /// Per flexible category.
+    by_category: Vec<(Uuid, i64)>,
+}
+
+impl Spent {
+    fn total(&self) -> i64 {
+        self.flex.saturating_add(self.no_category)
+    }
+}
+
+/// The spending plan for the `period` that contains `day` (RFC 0002).
 async fn spending(
     conn: &mut sqlx::PgConnection,
     currency: Currency,
-    month: Day,
-    next_month: Day,
-    flex_spent: i64,
-) -> Result<Spending> {
+    period: Period,
+    day: Day,
+    today: Day,
+) -> Result<SpendingPeriod> {
+    let start = period.start(day);
+    let next = period.next_start(start);
     let rows: Vec<SpendingRow> = sqlx::query_as(
-        "SELECT month, plan_minor FROM app.spending_plans \
-         WHERE month < $1 AND currency = $2 ORDER BY month",
+        "SELECT starts_on, plan_minor FROM app.spending_plans \
+         WHERE period = $1 AND starts_on < $2 AND currency = $3 ORDER BY starts_on",
     )
-    .bind(jiff_sqlx::Date::from(date_of(next_month)))
+    .bind(period.as_str())
+    .bind(jiff_sqlx::Date::from(date_of(next)))
     .bind(currency.code())
     .fetch_all(&mut *conn)
     .await?;
@@ -558,36 +711,28 @@ async fn spending(
         .into_iter()
         .map(|(m, p)| (day_of(m.to_jiff()), p))
         .collect();
-    let plan = plan_for(&rows, month);
-    // Money out with no category. Only money out: money in with no category
-    // can be a paycheck or a transfer. A split counts in its parts, which
-    // always have a category.
-    let no_category: i64 = sqlx::query_scalar(
-        "SELECT coalesce(sum(-t.amount_minor), 0)::bigint FROM app.transactions t \
-         LEFT JOIN app.user_overrides o ON o.transaction_id = t.id \
-         WHERE NOT coalesce(o.hidden, false) AND t.currency = $3 \
-           AND t.date >= $1 AND t.date < $2 AND t.amount_minor < 0 \
-           AND coalesce(o.category_id, t.category_id) IS NULL \
-           AND t.recurring_series_id IS NULL \
-           AND NOT EXISTS (SELECT 1 FROM app.transaction_splits s \
-                           WHERE s.transaction_id = t.id)",
-    )
-    .bind(jiff_sqlx::Date::from(date_of(month)))
-    .bind(jiff_sqlx::Date::from(date_of(next_month)))
-    .bind(currency.code())
-    .fetch_one(&mut *conn)
-    .await?;
-    let spent = flex_spent.saturating_add(no_category);
+    let plan = plan_for(&rows, start);
+    let now = spent_between(conn, currency, start, next).await?;
+    let previous = period.start(start.plus_days(-1));
+    let before = spent_between(conn, currency, previous, start).await?;
+    let spent = now.total();
     let m = |minor| Money::from_minor(minor, currency);
     let left = plan
         .map(|p| budget::left(m(p), m(0), m(spent)).map(Money::minor))
         .transpose()
         .map_err(money_error)?;
-    Ok(Spending {
+    let days_left = (start <= today && today < next).then(|| today.days_until(next));
+    Ok(SpendingPeriod {
+        period: period.as_str(),
+        start: date_of(start),
+        end: date_of(next.plus_days(-1)),
         plan,
         spent,
-        no_category,
+        no_category: now.no_category,
         left,
+        days_left,
+        previous_spent: before.total(),
+        by_category: now.by_category,
     })
 }
 

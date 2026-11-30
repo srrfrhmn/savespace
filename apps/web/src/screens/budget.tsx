@@ -4,18 +4,22 @@ import { type FormEvent, useId, useState } from "react";
 import { meQuery } from "../auth/session";
 import { CalmCard } from "../budget/calm";
 import {
+  type BudgetPeriod,
   type BudgetStyle,
   budgetQuery,
   type CategoryBudget,
-  type MonthBudget,
+  dayKey,
   monthKey,
   monthLabel,
-  setBudgetStyle,
+  type SpendingPeriod,
+  setBudgetSettings,
   setPlan,
   setSpendingPlan,
+  shiftDay,
   shiftMonth,
+  spendingQuery,
 } from "../budget/data";
-import { money, parseAmount } from "../format";
+import { bankDate, money, parseAmount } from "../format";
 import { categoriesQuery } from "../transactions/data";
 import { Button, describeError, Notice, Page } from "../ui";
 
@@ -39,22 +43,25 @@ export function Budget() {
   const [message, setMessage] = useState<string | null>(null);
   const names = new Map((categories.data ?? []).map((c) => [c.id, c.name]));
   const b = budget.data;
+  const simple = b?.style === "simple";
 
   return (
     <Page title="Budget">
-      <nav className="month-nav" aria-label="Month">
-        <Button variant="quiet" onPress={() => setMonth(shiftMonth(month, -1))}>
-          Previous month
-        </Button>
-        <h2 aria-live="polite">{monthLabel(month)}</h2>
-        <Button
-          variant="quiet"
-          isDisabled={month >= current}
-          onPress={() => setMonth(shiftMonth(month, 1))}
-        >
-          Next month
-        </Button>
-      </nav>
+      {simple ? null : (
+        <nav className="month-nav" aria-label="Month">
+          <Button variant="quiet" onPress={() => setMonth(shiftMonth(month, -1))}>
+            Previous month
+          </Button>
+          <h2 aria-live="polite">{monthLabel(month)}</h2>
+          <Button
+            variant="quiet"
+            isDisabled={month >= current}
+            onPress={() => setMonth(shiftMonth(month, 1))}
+          >
+            Next month
+          </Button>
+        </nav>
+      )}
 
       {budget.isError ? <Notice tone="problem">{describeError(budget.error)}</Notice> : null}
       {budget.isPending ? <p>Loading.</p> : null}
@@ -64,11 +71,11 @@ export function Budget() {
         <CalmCard calm={b.calm} currency={b.currency} calmMode={me?.calm_mode ?? false} />
       ) : null}
 
-      {b ? <StyleChoice style={b.style} onMessage={setMessage} /> : null}
-
-      {b?.style === "simple" ? (
-        <SimpleBudget b={b} month={month} current={month === current} names={names} />
+      {b ? (
+        <StyleChoice style={b.style} onMessage={setMessage} onChange={() => setMonth(current)} />
       ) : null}
+
+      {b && simple ? <SimpleBudget currency={b.currency} period={b.period} names={names} /> : null}
 
       {b && b.style !== "simple" ? (
         <p>
@@ -282,9 +289,11 @@ function PlanEditor({
 function StyleChoice({
   style,
   onMessage,
+  onChange,
 }: {
   style: string;
   onMessage: (message: string | null) => void;
+  onChange: () => void;
 }) {
   const queryClient = useQueryClient();
   // Optimistic: the choice moves at once and moves back if the save fails.
@@ -297,7 +306,8 @@ function StyleChoice({
     setPending(next);
     onMessage(null);
     try {
-      await setBudgetStyle(next);
+      await setBudgetSettings({ style: next });
+      onChange();
       await queryClient.invalidateQueries({ queryKey: ["budget"] });
       onMessage(
         next === "simple"
@@ -335,68 +345,130 @@ function StyleChoice({
   );
 }
 
-/** Days left in the current month, today included. */
-function daysLeft(): number {
-  const now = new Date();
-  const last = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
-  return last - now.getDate() + 1;
+/** "Week of Nov 30" or "November 2026". */
+function periodLabel(s: SpendingPeriod): string {
+  return s.period === "week" ? `Week of ${bankDate(s.start)}` : monthLabel(s.start.slice(0, 7));
 }
 
-/** The one number (RFC 0002): one spending plan for day-to-day spending. */
+/** The one number (RFC 0002): one spending plan for each week or month. */
 function SimpleBudget({
-  b,
-  month,
-  current,
+  currency: c,
+  period,
   names,
 }: {
-  b: MonthBudget;
-  month: string;
-  current: boolean;
+  currency: string;
+  period: string;
   names: Map<string, string>;
 }) {
-  const s = b.spending;
-  const c = b.currency;
-  const hasPlan = s.plan_minor !== null && s.plan_minor !== undefined;
-  const previous = useQuery({ ...budgetQuery(shiftMonth(month, -1)), enabled: !hasPlan });
+  const queryClient = useQueryClient();
+  const today = dayKey(new Date());
+  const [day, setDay] = useState(today);
+  const spending = useQuery(spendingQuery(day));
   const [editing, setEditing] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  const [pending, setPending] = useState<BudgetPeriod | null>(null);
+  const s = spending.data;
+  const weekly = (pending ?? period) === "week";
+  const unit = weekly ? "week" : "month";
 
-  let line: string;
-  if (!hasPlan) {
-    const last = previous.data?.spending.spent_minor ?? 0;
-    line = "You can set one number for day-to-day spending.";
-    if (last > 0) {
-      line += ` Last month: ${money(last, c)}.`;
+  async function choosePeriod(next: BudgetPeriod) {
+    if (pending) {
+      return;
     }
-  } else {
-    const left = s.left_minor ?? 0;
-    const days = current ? daysLeft() : 0;
-    const forDays = days > 0 ? ` for ${days} ${days === 1 ? "day" : "days"}` : "";
-    line =
-      left >= 0
-        ? `${spentText(s.spent_minor, c)} of ${money(s.plan_minor, c)}. ${money(left, c)} left${forDays}.`
-        : `${spentText(s.spent_minor, c)} of ${money(s.plan_minor, c)}. ${money(-left, c)} more than planned.`;
+    setPending(next);
+    setMessage(null);
+    setEditing(false);
+    try {
+      await setBudgetSettings({ period: next });
+      setDay(today);
+      await queryClient.invalidateQueries({ queryKey: ["budget"] });
+      setMessage(`Saved. Your spending plan is for each ${next}.`);
+    } catch (e) {
+      setMessage(describeError(e));
+    } finally {
+      setPending(null);
+    }
   }
 
-  const rows = b.categories
-    .filter((r) => r.kind === "flex" && r.spent_minor !== 0)
-    .map((r) => ({ name: names.get(r.category_id) ?? "Category", spent: r.spent_minor }));
-  if (s.no_category_minor > 0) {
+  let line = "";
+  if (s) {
+    const hasPlan = s.plan_minor !== null && s.plan_minor !== undefined;
+    if (!hasPlan) {
+      line = `You can set one number for day-to-day spending each ${unit}.`;
+      if (s.previous_spent_minor > 0) {
+        line += ` Last ${unit}: ${money(s.previous_spent_minor, c)}.`;
+      }
+    } else {
+      const left = s.left_minor ?? 0;
+      const days = s.days_left ?? 0;
+      const forDays = days > 0 ? ` for ${days} ${days === 1 ? "day" : "days"}` : "";
+      line =
+        left >= 0
+          ? `${spentText(s.spent_minor, c)} of ${money(s.plan_minor, c)}. ${money(left, c)} left${forDays}.`
+          : `${spentText(s.spent_minor, c)} of ${money(s.plan_minor, c)}. ${money(-left, c)} more than planned.`;
+    }
+  }
+
+  const rows = (s?.categories ?? []).map((r) => ({
+    name: names.get(r.category_id) ?? "Category",
+    spent: r.spent_minor,
+  }));
+  if (s && s.no_category_minor > 0) {
     rows.push({ name: "No category", spent: s.no_category_minor });
   }
   rows.sort((x, y) => y.spent - x.spent);
+  const isCurrent = s ? s.days_left !== null && s.days_left !== undefined : true;
 
   return (
     <>
+      <fieldset className="verdict">
+        <legend>Plan for each</legend>
+        {(
+          [
+            ["week", "Week (Monday to Sunday)"],
+            ["month", "Month"],
+          ] as const
+        ).map(([value, label]) => (
+          <label key={value} className="check">
+            <input
+              type="radio"
+              name="budget-period"
+              value={value}
+              checked={(pending ?? period) === value}
+              onChange={() => void choosePeriod(value)}
+            />
+            {label}
+          </label>
+        ))}
+      </fieldset>
+
+      <nav className="month-nav" aria-label={weekly ? "Week" : "Month"}>
+        <Button variant="quiet" isDisabled={!s} onPress={() => s && setDay(shiftDay(s.start, -1))}>
+          {weekly ? "Previous week" : "Previous month"}
+        </Button>
+        <h2 aria-live="polite">{s ? periodLabel(s) : ""}</h2>
+        <Button
+          variant="quiet"
+          isDisabled={!s || isCurrent}
+          onPress={() => s && setDay(shiftDay(s.end, 1))}
+        >
+          {weekly ? "Next week" : "Next month"}
+        </Button>
+      </nav>
+
+      {spending.isError ? <Notice tone="problem">{describeError(spending.error)}</Notice> : null}
+
       <section className="card" aria-labelledby="spending-h">
-        <h2 id="spending-h">Monthly spending plan</h2>
-        <p>{line}</p>
+        <h2 id="spending-h">{weekly ? "Weekly spending plan" : "Monthly spending plan"}</h2>
+        {s ? <p>{line}</p> : <p>Loading.</p>}
         <Notice>{message}</Notice>
-        {editing ? (
+        {s && editing ? (
           <SpendingEditor
-            planMinor={hasPlan ? (s.plan_minor ?? null) : null}
+            planMinor={s.plan_minor ?? null}
             currency={c}
-            month={month}
+            from={s.start}
+            startText={s.period === "week" ? `the week of ${bankDate(s.start)}` : periodLabel(s)}
+            weekly={weekly}
             onDone={(text) => {
               setEditing(false);
               setMessage(text);
@@ -405,6 +477,7 @@ function SimpleBudget({
         ) : (
           <Button
             variant="quiet"
+            isDisabled={!s}
             onPress={() => {
               setEditing(true);
               setMessage(null);
@@ -443,12 +516,16 @@ function SimpleBudget({
 function SpendingEditor({
   planMinor,
   currency,
-  month,
+  from,
+  startText,
+  weekly,
   onDone,
 }: {
   planMinor: number | null;
   currency: string;
-  month: string;
+  from: string;
+  startText: string;
+  weekly: boolean;
   onDone: (message: string | null) => void;
 }) {
   const queryClient = useQueryClient();
@@ -461,7 +538,7 @@ function SpendingEditor({
     setBusy(true);
     setError(null);
     try {
-      await setSpendingPlan(month, plan);
+      await setSpendingPlan(from, plan);
       await queryClient.invalidateQueries({ queryKey: ["budget"] });
       onDone(text);
     } catch (e) {
@@ -474,16 +551,22 @@ function SpendingEditor({
     e.preventDefault();
     const minor = parseAmount(amount, currency);
     if (minor === null || minor < 0) {
-      setError("Enter an amount, for example 2500 or 2500.50.");
+      setError(
+        weekly
+          ? "Enter an amount, for example 500 or 500.50."
+          : "Enter an amount, for example 2500 or 2500.50.",
+      );
       return;
     }
-    void save(minor, `Saved. Your spending plan applies from ${monthLabel(month)} on.`);
+    void save(minor, `Saved. Your spending plan applies from ${startText} on.`);
   }
 
   return (
     <form className="form budget-panel" onSubmit={submit} aria-label="Spending plan">
       <div className="field">
-        <label htmlFor={`${field}-amount`}>Monthly spending plan</label>
+        <label htmlFor={`${field}-amount`}>
+          {weekly ? "Weekly spending plan" : "Monthly spending plan"}
+        </label>
         <input
           id={`${field}-amount`}
           inputMode="decimal"
@@ -499,7 +582,7 @@ function SpendingEditor({
           <Button
             variant="quiet"
             isPending={busy}
-            onPress={() => save(null, `Your spending plan ends from ${monthLabel(month)}.`)}
+            onPress={() => save(null, `Your spending plan ends from ${startText}.`)}
           >
             Remove plan
           </Button>

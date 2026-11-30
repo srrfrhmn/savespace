@@ -12,7 +12,7 @@ use std::time::Duration;
 use anyhow::Context;
 use domain_categorize::CategorizeService;
 use domain_insights::InsightService;
-use domain_insights::facts::MonthInput;
+use domain_insights::facts::{MonthInput, Period};
 use domain_ledger::LedgerService;
 use domain_notify::NotifyService;
 use domain_recurring::RecurringService;
@@ -208,11 +208,12 @@ async fn generate_insights(ctx: Arc<Ctx>, job: Job) -> anyhow::Result<()> {
     let month = ctx.insights.local_month(household_id).await?;
     let budget = ctx.ledger.budget_month(household_id, month).await?;
     let input = if budget.style == "simple" {
-        budget
-            .spending
+        let spending = ctx.ledger.spending_period(household_id, None).await?;
+        let period = Period::parse(spending.period).unwrap_or(Period::Month);
+        spending
             .plan
-            .zip(budget.spending.left)
-            .map(|(plan, left)| MonthInput { plan, left })
+            .zip(spending.left)
+            .map(|(plan, left)| MonthInput { period, plan, left })
     } else {
         let planned: Vec<_> = budget
             .categories
@@ -220,6 +221,7 @@ async fn generate_insights(ctx: Arc<Ctx>, job: Job) -> anyhow::Result<()> {
             .filter(|c| c.kind == "flex" && c.plan.is_some())
             .collect();
         (!planned.is_empty()).then(|| MonthInput {
+            period: Period::Month,
             plan: planned
                 .iter()
                 .map(|c| c.plan.unwrap_or(0) + c.carried)

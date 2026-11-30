@@ -53,17 +53,33 @@ export async function setCalmMode(calm: boolean) {
 }
 
 export type BudgetStyle = "categories" | "simple";
+export type BudgetPeriod = "week" | "month";
+export type SpendingPeriod = Schemas["SpendingPeriod"];
 
-/** The one number (RFC 0002): the spending plan from `month` on. `null` ends it. */
-export async function setSpendingPlan(month: string, planMinor: number | null) {
-  ok(
-    await api.PUT("/budgets/{month}/spending", {
-      params: { path: { month } },
-      body: { plan_minor: planMinor },
-    }),
-  );
+/** "2026-11-30" for a date, in the browser's time zone. */
+export function dayKey(date: Date): string {
+  return `${monthKey(date)}-${String(date.getDate()).padStart(2, "0")}`;
 }
 
-export async function setBudgetStyle(style: BudgetStyle) {
-  ok(await api.PUT("/budget_style", { body: { style } }));
+/** The day before or after "YYYY-MM-DD". */
+export function shiftDay(day: string, by: number): string {
+  const [y, m, d] = day.split("-").map(Number);
+  return dayKey(new Date(y ?? 2000, (m ?? 1) - 1, (d ?? 1) + by));
+}
+
+/** The one number (RFC 0002) for the week or month that contains `day`. */
+export function spendingQuery(day: string) {
+  return queryOptions({
+    queryKey: ["budget", "spending", day],
+    queryFn: async () => ok(await api.GET("/spending", { params: { query: { date: day } } })),
+  });
+}
+
+/** Sets the spending plan from the period that contains `from` on. `null` ends it. */
+export async function setSpendingPlan(from: string, planMinor: number | null) {
+  ok(await api.PUT("/spending", { body: { from, plan_minor: planMinor } }));
+}
+
+export async function setBudgetSettings(change: { style?: BudgetStyle; period?: BudgetPeriod }) {
+  ok(await api.PATCH("/budget_settings", { body: change }));
 }

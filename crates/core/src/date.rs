@@ -72,6 +72,14 @@ impl Day {
         Self::from_ymd(y, m, 1).unwrap_or(self)
     }
 
+    /// The Monday of this day's week (weeks start on Monday).
+    #[must_use]
+    pub const fn week_start(self) -> Self {
+        // 1970-01-01 was a Thursday: day 0 is weekday 3 (Monday = 0).
+        let weekday = (self.0 + 3).rem_euclid(7);
+        self.plus_days(-weekday)
+    }
+
     /// Days from `self` to `later`. Negative if `later` is earlier.
     pub const fn days_until(self, later: Self) -> i32 {
         later.0 - self.0
@@ -105,6 +113,15 @@ mod tests {
         assert_eq!(Day(-1).ymd(), (1969, 12, 31));
         assert_eq!(Day::from_ymd(2026, 2, 29), None);
         assert_eq!(Day::from_ymd(2026, 13, 1), None);
+    }
+
+    #[test]
+    fn weeks_start_on_monday() {
+        let d = |m, day| Day::from_ymd(2026, m, day).unwrap();
+        assert_eq!(d(11, 30).week_start(), d(11, 30)); // a Monday
+        assert_eq!(d(12, 6).week_start(), d(11, 30)); // a Sunday
+        assert_eq!(d(12, 1).week_start(), d(11, 30));
+        assert_eq!(Day(0).week_start(), Day(-3)); // Thu 1970-01-01 -> Mon
     }
 
     #[test]

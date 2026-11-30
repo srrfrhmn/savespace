@@ -37,6 +37,7 @@ pub const DAILY_JOB: &str = "insights.daily";
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
+    use savespace_core::budget::Period;
     use savespace_core::recurring::Cadence;
     use savespace_core::{Currency, Day};
     use uuid::Uuid;
@@ -102,7 +103,8 @@ mod tests {
     fn on_track_uses_a_linear_pace() {
         let mut f = empty();
         let month = MonthFacts {
-            month_start: day(2026, 11, 1),
+            period: Period::Month,
+            start: day(2026, 11, 1),
             day: 15,
             days: 30,
             plan: 60_000,
@@ -119,6 +121,44 @@ mod tests {
             spent: 32_000,
             left: 28_000,
             ..month
+        });
+        assert_eq!(ids(&f), Vec::<&str>::new(), "more than 5% over the pace");
+    }
+
+    /// RFC 0002: a weekly spending plan, Monday to Sunday.
+    #[test]
+    fn week_on_track_uses_the_week() {
+        let mut f = empty();
+        // Thursday Nov 19: day 4 of 7. Pace: $400 x 4/7 = $228.57.
+        let week = MonthFacts {
+            period: Period::Week,
+            start: day(2026, 11, 16),
+            day: 4,
+            days: 7,
+            plan: 40_000,
+            spent: 22_000,
+            left: 18_000,
+        };
+        f.month = Some(week);
+        let c = run(&f);
+        assert_eq!(
+            (c[0].rule_id, c[0].text.as_str(), c[0].scope.as_str()),
+            (
+                "budget.week_on_track",
+                "You are on track for your weekly budget. $180 left for 4 days.",
+                "week:2026-11-16"
+            )
+        );
+        f.month = Some(MonthFacts { day: 1, ..week });
+        assert_eq!(
+            ids(&f),
+            Vec::<&str>::new(),
+            "Monday is too early for a pace"
+        );
+        f.month = Some(MonthFacts {
+            spent: 24_100,
+            left: 15_900,
+            ..week
         });
         assert_eq!(ids(&f), Vec::<&str>::new(), "more than 5% over the pace");
     }
@@ -243,7 +283,8 @@ mod tests {
                             history,
                         }),
                         month: Some(MonthFacts {
-                            month_start: day(2026, 11, 1),
+                            period: Period::Month,
+                            start: day(2026, 11, 1),
                             day: d.min(30),
                             days: 30,
                             plan,

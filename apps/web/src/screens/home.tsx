@@ -157,6 +157,7 @@ const RULE_NAMES: Record<string, string> = {
   "spend.week_below_usual": "Weeks with less spending than usual",
   "spend.week_above_usual": "Weeks with more spending than usual",
   "budget.month_on_track": "On track for the monthly budget",
+  "budget.week_on_track": "On track for the weekly budget",
   "txn.recurring_expected": "Expected recurring charges",
   "txn.recurring_higher": "Recurring charges higher than usual",
   "recurring.upcoming": "Upcoming recurring charges",

@@ -178,6 +178,17 @@ test("budget, recurring, and home", async () => {
   await expect(page.getByText(/^Saved\. Your spending plan applies from/)).toBeVisible();
   await expect(page.getByText(/ of \$2,500\./)).toBeVisible();
   await checkScreen("budget (one number)");
+  // Weekly: Monday to Sunday, with its own plan.
+  await page.getByLabel("Week (Monday to Sunday)").check();
+  await expect(page.getByText("Saved. Your spending plan is for each week.")).toBeVisible();
+  await expect(page.getByRole("heading", { name: /^Week of / })).toBeVisible();
+  await page.getByRole("button", { name: "Plan" }).click();
+  await spending.getByLabel("Weekly spending plan").fill("500");
+  await spending.getByRole("button", { name: "Save plan" }).click();
+  await expect(page.getByText(/ of \$500\./)).toBeVisible();
+  await checkScreen("budget (one number, weekly)");
+  await page.getByLabel("Month", { exact: true }).check();
+  await expect(page.getByText(/ of \$2,500\./)).toBeVisible();
   await page.getByLabel("By category").check();
   await expect(page.getByRole("heading", { name: "Flexible" })).toBeVisible();
 

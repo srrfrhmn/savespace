@@ -1,11 +1,11 @@
 //! The flex budget, calm state, and recurring series (design doc §6.1, §11.6).
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use domain_ledger::budget::{self, PlanChange};
+use domain_ledger::budget::{self, BudgetSettings, PlanChange};
 use domain_recurring::RecurringError;
 use serde::{Deserialize, Deserializer, Serialize};
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
@@ -18,8 +18,8 @@ pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(get_budget))
         .routes(routes!(set_plan))
-        .routes(routes!(set_spending_plan))
-        .routes(routes!(set_style))
+        .routes(routes!(get_spending, set_spending_plan))
+        .routes(routes!(set_settings))
         .routes(routes!(list_recurring))
 }
 
@@ -109,10 +109,19 @@ pub struct CalmState {
     pub until: jiff::civil::Date,
 }
 
-/// The spending plan: one number for day-to-day spending (RFC 0002).
+/// The spending plan for one period: one number for day-to-day spending
+/// (RFC 0002).
 #[derive(Debug, Serialize, ToSchema)]
-pub struct SpendingPlan {
-    /// The monthly plan. `null` if no plan.
+pub struct SpendingPeriod {
+    /// `week` (Monday to Sunday) or `month`.
+    pub period: String,
+    /// The first day of the period (`YYYY-MM-DD`).
+    #[schema(value_type = String, format = Date)]
+    pub start: jiff::civil::Date,
+    /// The last day of the period (`YYYY-MM-DD`).
+    #[schema(value_type = String, format = Date)]
+    pub end: jiff::civil::Date,
+    /// The plan for this period. `null` if no plan.
     pub plan_minor: Option<i64>,
     /// Spent: flexible categories, plus money out with no category that is
     /// not a recurring charge.
@@ -121,6 +130,21 @@ pub struct SpendingPlan {
     pub no_category_minor: i64,
     /// Plan minus spent. Negative means more than planned. `null` if no plan.
     pub left_minor: Option<i64>,
+    /// Days left, today included. `null` if today is not in the period.
+    pub days_left: Option<i32>,
+    /// Spent in the period before.
+    pub previous_spent_minor: i64,
+    /// Spent per flexible category in this period, largest first.
+    pub categories: Vec<CategorySpent>,
+}
+
+/// Spent in one flexible category.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CategorySpent {
+    /// The category ID (`cat_…`).
+    pub category_id: String,
+    /// Spent. Negative if refunds were larger.
+    pub spent_minor: i64,
 }
 
 /// The budget for one month.
@@ -133,8 +157,8 @@ pub struct MonthBudget {
     /// The budget style: `categories` (a plan per category) or `simple` (one
     /// spending plan).
     pub style: String,
-    /// The spending plan for this month, in every style.
-    pub spending: SpendingPlan,
+    /// The period of the spending plan: `week` or `month`.
+    pub period: String,
     /// Fixed, flexible, and non-monthly categories, in display order.
     pub categories: Vec<CategoryBudget>,
     /// The fixed bucket.
@@ -169,12 +193,7 @@ async fn get_budget(
         month: format!("{:04}-{:02}", b.month.year(), b.month.month()),
         currency: b.currency,
         style: b.style,
-        spending: SpendingPlan {
-            plan_minor: b.spending.plan,
-            spent_minor: b.spending.spent,
-            no_category_minor: b.spending.no_category,
-            left_minor: b.spending.left,
-        },
+        period: b.period.to_owned(),
         categories: b
             .categories
             .into_iter()
@@ -269,55 +288,118 @@ fn check_plan(plan: Option<i64>) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Which period.
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct SpendingQuery {
+    /// A day in the period (`YYYY-MM-DD`). Default: today.
+    pub date: Option<String>,
+}
+
+fn date(value: Option<&str>) -> Result<Option<jiff::civil::Date>, ApiError> {
+    value
+        .map(|v| {
+            v.parse().map_err(|_| {
+                ApiError::invalid("date_invalid", "date must be YYYY-MM-DD.").param("date")
+            })
+        })
+        .transpose()
+}
+
+/// Gets the spending plan for the period that contains a day, in the
+/// household's period (week or month).
+#[utoipa::path(get, path = "/spending", tag = "budget",
+    params(SpendingQuery),
+    responses((status = 200, body = SpendingPeriod), (status = "4XX", body = ErrorBody)))]
+async fn get_spending(
+    State(state): State<AppState>,
+    auth: Auth,
+    Query(query): Query<SpendingQuery>,
+) -> Result<Json<SpendingPeriod>, ApiError> {
+    let s = state
+        .ledger
+        .spending_period(auth.session.household_id, date(query.date.as_deref())?)
+        .await?;
+    Ok(Json(SpendingPeriod {
+        period: s.period.to_owned(),
+        start: s.start,
+        end: s.end,
+        plan_minor: s.plan,
+        spent_minor: s.spent,
+        no_category_minor: s.no_category,
+        left_minor: s.left,
+        days_left: s.days_left,
+        previous_spent_minor: s.previous_spent,
+        categories: s
+            .by_category
+            .into_iter()
+            .map(|(id, spent)| CategorySpent {
+                category_id: ids::encode(ids::CATEGORY, id),
+                spent_minor: spent,
+            })
+            .collect(),
+    }))
+}
+
 /// A spending plan change.
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SetSpendingPlanRequest {
-    /// The monthly plan in minor units, from this month on. `null` ends the
-    /// plan from this month.
+    /// A day in the first period of the plan (`YYYY-MM-DD`). The plan
+    /// applies from the start of that period on.
+    #[schema(value_type = String, format = Date)]
+    pub from: jiff::civil::Date,
+    /// The plan in minor units for each period. `null` ends the plan from
+    /// that period.
     pub plan_minor: Option<i64>,
 }
 
-/// Sets the spending plan (the one number) from a month on.
-#[utoipa::path(put, path = "/budgets/{month}/spending", tag = "budget",
-    params(("month" = String, Path, description = "The month, `YYYY-MM`.")),
+/// Sets the spending plan (the one number) from a period on, in the
+/// household's period.
+#[utoipa::path(put, path = "/spending", tag = "budget",
     request_body = SetSpendingPlanRequest,
     responses((status = 204), (status = "4XX", body = ErrorBody)))]
 async fn set_spending_plan(
     State(state): State<AppState>,
     auth: Auth,
-    Path(value): Path<String>,
     Json(body): Json<SetSpendingPlanRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let month = month(&value)?;
     check_plan(body.plan_minor)?;
     state
         .ledger
-        .set_spending_plan(auth.session.household_id, month, body.plan_minor)
+        .set_spending_plan(auth.session.household_id, body.from, body.plan_minor)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The budget style.
+/// Budget settings. A field that is not in the body does not change.
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-pub struct SetStyleRequest {
+pub struct BudgetSettingsRequest {
     /// `categories` (a plan per category) or `simple` (one spending plan).
-    pub style: String,
+    pub style: Option<String>,
+    /// The period of the spending plan: `week` (Monday to Sunday) or `month`.
+    pub period: Option<String>,
 }
 
-/// Sets the budget style.
-#[utoipa::path(put, path = "/budget_style", tag = "budget",
-    request_body = SetStyleRequest,
+/// Changes the budget style or the period of the spending plan.
+#[utoipa::path(patch, path = "/budget_settings", tag = "budget",
+    request_body = BudgetSettingsRequest,
     responses((status = 204), (status = "4XX", body = ErrorBody)))]
-async fn set_style(
+async fn set_settings(
     State(state): State<AppState>,
     auth: Auth,
-    Json(body): Json<SetStyleRequest>,
+    Json(body): Json<BudgetSettingsRequest>,
 ) -> Result<StatusCode, ApiError> {
     state
         .ledger
-        .set_style(auth.session.household_id, &body.style)
+        .set_settings(
+            auth.session.household_id,
+            &BudgetSettings {
+                style: body.style,
+                period: body.period,
+            },
+        )
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

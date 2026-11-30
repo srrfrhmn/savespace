@@ -5,7 +5,7 @@
 //! yearly amount, set aside in 12 parts, so a large yearly cost is not "over
 //! budget" in the month it posts. Spending is a positive amount here.
 
-use crate::{Money, MoneyError};
+use crate::{Day, Money, MoneyError};
 
 /// What is left of a monthly plan: `plan + carried − spent`. Negative means
 /// more was spent than planned.
@@ -49,6 +49,51 @@ pub fn set_aside_by_month(yearly: Money, month: u8) -> Result<Money, MoneyError>
         .map_err(|_| MoneyError::Overflow)?;
     let months = usize::from(month.clamp(1, 12));
     Money::sum(yearly.currency(), parts.into_iter().take(months))
+}
+
+/// The period of a spending plan (RFC 0002): a week (Monday to Sunday) or a
+/// calendar month.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Period {
+    /// Monday to Sunday.
+    Week,
+    /// A calendar month.
+    Month,
+}
+
+impl Period {
+    /// `week` or `month`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Week => "week",
+            Self::Month => "month",
+        }
+    }
+
+    /// The period for `week` or `month`.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "week" => Some(Self::Week),
+            "month" => Some(Self::Month),
+            _ => None,
+        }
+    }
+
+    /// The first day of the period that contains `day`.
+    pub fn start(self, day: Day) -> Day {
+        match self {
+            Self::Week => day.week_start(),
+            Self::Month => day.month_start(),
+        }
+    }
+
+    /// The first day of the next period, for a period that starts on `start`.
+    pub fn next_start(self, start: Day) -> Day {
+        match self {
+            Self::Week => start.plus_days(7),
+            Self::Month => start.plus_months(1),
+        }
+    }
 }
 
 /// The calm-mode state (§6.1): a word instead of a balance.
@@ -134,6 +179,22 @@ mod tests {
         assert_eq!(set_aside_by_month(usd(10_001), 12), Ok(usd(10_001)));
         let first = set_aside_by_month(usd(10_001), 1).unwrap().minor();
         assert!(first == 833 || first == 834);
+    }
+
+    #[test]
+    fn periods() {
+        let d = |m, day| Day::from_ymd(2026, m, day).unwrap();
+        assert_eq!(Period::Week.start(d(12, 3)), d(11, 30));
+        assert_eq!(Period::Week.next_start(d(11, 30)), d(12, 7));
+        assert_eq!(Period::Month.start(d(12, 3)), d(12, 1));
+        assert_eq!(
+            Period::Month.next_start(d(12, 1)),
+            Day::from_ymd(2027, 1, 1).unwrap()
+        );
+        for p in [Period::Week, Period::Month] {
+            assert_eq!(Period::parse(p.as_str()), Some(p));
+        }
+        assert_eq!(Period::parse("year"), None);
     }
 
     #[test]
